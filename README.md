@@ -13,6 +13,8 @@ pip install aiohttp pynput cryptography qrcode
 python phone_mouse.py
 ```
 
+On Windows you can simply double-click `phone_mouse.bat`: it installs what's missing and starts the server.
+
 Phone and computer must be on the same Wi-Fi. School or office Wi-Fi often blocks devices from talking to each
 other: use your home Wi-Fi or your phone's hotspot. Windows asks to let Python through the firewall: allow it.
 
