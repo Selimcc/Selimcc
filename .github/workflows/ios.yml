@@ -1,0 +1,39 @@
+# Builds the iPhone app on GitHub's Macs and publishes PhoneMouse.ipa (unsigned: Sideloadly signs it
+# with your Apple ID when it installs it). Runs on every push, or by hand from the Actions tab.
+name: iPhone app
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: ios
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generate the Xcode project
+        run: brew install xcodegen && xcodegen generate
+
+      - name: Build (unsigned)
+        run: >
+          xcodebuild -project PhoneMouse.xcodeproj -scheme PhoneMouse -configuration Release
+          -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          build
+
+      - name: Package PhoneMouse.ipa
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PhoneMouse.app Payload/
+          zip -qry PhoneMouse.ipa Payload
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PhoneMouse-ipa
+          path: ios/PhoneMouse.ipa

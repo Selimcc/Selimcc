@@ -1,0 +1,48 @@
+# Phone Mouse
+
+Use your phone as an air mouse: aim it to move your computer's cursor, click with its buttons.
+
+- `phone_mouse.py` runs on the computer (Windows, macOS, Linux/X11) and moves the real cursor.
+- Any phone can open the web page it serves (on-screen buttons, nothing to install).
+- The iPhone app in `ios/` adds the hardware buttons: **Vol+ = left click, Vol− = right click, hold = drag**.
+
+## 1. Computer
+
+```
+pip install aiohttp pynput cryptography qrcode
+python phone_mouse.py
+```
+
+Phone and computer must be on the same Wi-Fi. School or office Wi-Fi often blocks devices from talking to each
+other: use your home Wi-Fi or your phone's hotspot. Windows asks to let Python through the firewall: allow it.
+
+## 2. iPhone app (volume buttons)
+
+### Build it on GitHub (no Mac needed)
+
+1. Push this folder to a GitHub repository.
+2. The **iPhone app** workflow starts by itself (Actions tab). When the run is green (about 5 minutes), download
+   the **PhoneMouse-ipa** artifact at the bottom of the run page and unzip it: you get `PhoneMouse.ipa`.
+
+### Install it with Sideloadly (Windows)
+
+1. If iTunes or iCloud came from the Microsoft Store, uninstall them first.
+2. iTunes: https://www.apple.com/itunes/download/win64 (file `iTunes64Setup.exe`)
+3. iCloud: https://updates.cdn-apple.com/2020/windows/001-39935-20200911-1A70AA56-F448-11EA-8CC0-99D41950005E/iCloudSetup.exe (file `iCloudSetup.exe`)
+4. Sideloadly: https://sideloadly.io/SideloadlySetup64.exe (file `SideloadlySetup64.exe`)
+5. Plug the iPhone in with a cable, unlock it and tap **Trust**. In Sideloadly, drop `PhoneMouse.ipa` in,
+   enter your Apple ID and click **Start**.
+6. On the iPhone: Settings > Privacy & Security > **Developer Mode** > On (the phone restarts), then
+   Settings > General > **VPN & Device Management** > your Apple ID > **Trust**.
+
+With a free Apple ID the app stops opening after 7 days: install it again, or turn on Sideloadly's auto-refresh.
+
+### Use it
+
+Start `phone_mouse.py`, open the app and scan the QR code. Hold the phone like a TV remote (or upright like a
+camera) and turn it to move the cursor.
+
+- Vol+ = left click, Vol− = right click, hold = drag
+- On screen: L / R buttons, a scroll strip, Pause motion, Speed, Flip (if an axis feels reversed), Pair (scan again)
+- The camera stays on while the app is open (green dot): iOS only gives the volume buttons to an app that is
+  using its camera. The power button can't be used by any app.
