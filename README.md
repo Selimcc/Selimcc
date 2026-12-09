@@ -21,8 +21,9 @@ other: use your home Wi-Fi or your phone's hotspot. Windows asks to let Python t
 ### Build it on GitHub (no Mac needed)
 
 1. Push this folder to a GitHub repository.
-2. The **iPhone app** workflow starts by itself (Actions tab). When the run is green (about 5 minutes), download
-   the **PhoneMouse-ipa** artifact at the bottom of the run page and unzip it: you get `PhoneMouse.ipa`.
+2. The **iPhone app** workflow runs by itself on every push (Actions tab, about 2 minutes). It puts the result on
+   the `phone-mouse-ipa` branch: download `PhoneMouse.ipa` from there (it is also attached to each run as the
+   **PhoneMouse-ipa** artifact).
 
 ### Install it with Sideloadly (Windows)
 

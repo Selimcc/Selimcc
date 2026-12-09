@@ -9,6 +9,8 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    permissions:
+      contents: write   # to publish PhoneMouse.ipa on the phone-mouse-ipa branch
     defaults:
       run:
         working-directory: ios
@@ -37,3 +39,13 @@ jobs:
         with:
           name: PhoneMouse-ipa
           path: ios/PhoneMouse.ipa
+
+      - name: Publish PhoneMouse.ipa on the phone-mouse-ipa branch (direct download link)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ipa && cp PhoneMouse.ipa /tmp/ipa/ && cd /tmp/ipa
+          git init -q -b phone-mouse-ipa
+          git add PhoneMouse.ipa
+          git -c user.name="Selim Jabnoun" -c user.email="selimjabnoun039@gmail.com" commit -qm "PhoneMouse.ipa built from ${GITHUB_SHA::7}"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" phone-mouse-ipa
