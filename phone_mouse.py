@@ -362,7 +362,10 @@ PAGE = r"""<!doctype html>
   #wheel { border:1px dashed var(--edge); border-radius:18px; display:flex; align-items:center; justify-content:center;
            color:var(--muted); font-size:12px; letter-spacing:.12em; writing-mode:vertical-rl; }
   #wheel.on { border-color:var(--accent); color:var(--text); }
-  #pause { flex:none; height:17vh; min-height:72px; font-size:17px; }
+  #row { flex:none; display:flex; gap:8px; height:17vh; min-height:72px; }
+  #row button { flex:1; font-size:16px; line-height:1.3; }
+  #row small { display:block; font-size:12px; color:var(--muted); }
+  #mode.table { border-color:var(--accent); }
   #pause.paused { background:#2b2112; border-color:#8a6630; }
   footer { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--muted); }
   footer input { flex:1; min-width:60px; accent-color:var(--accent); }
@@ -384,14 +387,14 @@ PAGE = r"""<!doctype html>
   <div id="wheel">SCROLL</div>
   <button class="btn" id="right">R</button>
 </section>
-<button id="pause">Pause motion</button>
+<div id="row"><button id="mode"></button><button id="pause">Pause motion</button></div>
 <footer>
   <span>Speed</span><input id="speed" type="range" min="0.3" max="3" step="0.1">
   <button class="chip" id="flipx">Flip &harr;</button><button class="chip" id="flipy">Flip &varr;</button>
 </footer>
 <div id="start">
   <h1>Phone Mouse</h1>
-  <p>Hold the phone in portrait like a TV remote, top edge towards your screen, and turn it to move the cursor.</p>
+  <p>Air mouse: hold the phone like a TV remote and turn it. Table mouse: lay it flat on the table and slide it.</p>
   <button id="go">Start</button>
   <p id="msg"></p>
 </div>
@@ -406,7 +409,8 @@ PAGE = r"""<!doctype html>
   // ---- settings, remembered on this phone ----
   const saved = (k, d) => { try { const v = localStorage.getItem('pm_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } };
   const save = (k, v) => { try { localStorage.setItem('pm_' + k, JSON.stringify(v)); } catch (e) {} };
-  const S = { speed: saved('speed', 1), flipx: saved('flipx', false), flipy: saved('flipy', false), paused: false };
+  const S = { speed: saved('speed', 1), flipx: saved('flipx', false), flipy: saved('flipy', false), paused: false,
+               pointing: saved('pointing', 'air') };    // 'air' (aim the phone) or 'table' (slide it like a mouse)
 
   // ---- link to the computer: WebSocket, or plain HTTPS requests if the browser refuses it ----
   let ws = null, mode = params.get('t') === 'http' ? 'http' : 'ws', wsWorked = false, wsFails = 0;
@@ -468,11 +472,30 @@ PAGE = r"""<!doctype html>
     };
   }
 
-  let axis = null, prev = null, freezeUntil = 0, sensorSeen = false;
+  let axis = null, prev = null, freezeUntil = 0, sensorSeen = false, upZ = 1;
+
+  // Every cursor move goes through here, so a click can undo the last few pixels (see undoWobble).
+  const recent = [];
+  function move(dx, dy) {
+    const now = performance.now();
+    recent.push([now, dx, dy]);
+    while (recent.length && now - recent[0][0] > 200) recent.shift();
+    send({ t: 'm', dx, dy });
+  }
+  // Pressing a button nudges the phone a split second before the press registers. If the cursor only moved a
+  // little in that moment, put it back, so the click lands where you were pointing.
+  function undoWobble() {
+    const now = performance.now();
+    let sx = 0, sy = 0;
+    for (const [t, dx, dy] of recent) if (now - t <= 150) { sx += dx; sy += dy; }
+    recent.length = 0;
+    if ((sx || sy) && Math.hypot(sx, sy) <= 80) send({ t: 'm', dx: -sx, dy: -sy });
+  }
 
   function onOrientation(e) {
     if (e.alpha == null || e.beta == null || e.gamma == null) return;
     sensorSeen = true;
+    upZ = Math.cos(e.beta * D) * Math.cos(e.gamma * D);       // 1 = lying flat, screen up (used by table mode)
     const now = performance.now();
     const v = aims(e.alpha, e.beta, e.gamma);
     // Aim with the top edge when the phone is held flat, with the back when it's held upright: whichever is
@@ -485,7 +508,7 @@ PAGE = r"""<!doctype html>
     const pitch = Math.asin(Math.max(-1, Math.min(1, p[2]))) / D;
     const last = prev;
     prev = { yaw, pitch, t: now };
-    if (!last || S.paused || now < freezeUntil) return;
+    if (!last || S.paused || now < freezeUntil || S.pointing !== 'air') return;
 
     let dYaw = yaw - last.yaw;
     dYaw -= 360 * Math.round(dYaw / 360);                     // wrap around +-180 degrees
@@ -496,7 +519,76 @@ PAGE = r"""<!doctype html>
     if (speed < 1.5) return;                                   // ignore hand tremor and slow drift
     // Pixels per degree grow with speed: slow = precise, a quick flick crosses the screen.
     const k = 60 * S.speed * (0.25 + 0.75 * Math.min(speed / 120, 1));
-    send({ t: 'm', dx: (S.flipx ? h : -h) * k, dy: (S.flipy ? vt : -vt) * k });
+    move((S.flipx ? h : -h) * k, (S.flipy ? vt : -vt) * k);
+  }
+
+  // ---- table mode: the phone lies flat and slides like a mouse ----
+  // Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the accelerometer:
+  // acceleration is added up into a speed while the phone slides, and the speed is set back to exactly zero as
+  // soon as the phone rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing.
+  const TT = { A_DEAD: 0.05, A_START: 0.25, A_RESTART: 0.9, QUIET_A: 0.15, QUIET_ROT: 0.15, QUIET_S: 0.08,
+               QUIET_S_FAST: 0.25, BLOCK_S: 0.4, LIFT_AZ: 1.5, LIFT_ROT: 0.6, FLAT: 0.966 };
+  const newSlide = () => ({ vx: 0, vy: 0, px: 0, py: 0, moving: false, last: null, quietSince: null,
+                            settleUntil: 0, blockUntil: 0, bx: 0, by: 0 });
+  function slideStop(s, t) {
+    const peak = Math.hypot(s.px, s.py);
+    if (t !== undefined && peak > 0.02) {           // a real stroke just ended: its braking must not start a move back
+      s.bx = s.px / peak; s.by = s.py / peak; s.blockUntil = t + TT.BLOCK_S;
+    }
+    s.vx = s.vy = s.px = s.py = 0; s.moving = false;
+  }
+  // t in s; ax, ay, az: real acceleration in m/s2 (x right, y towards the top edge, z out of the screen);
+  // upZ: 1 when flat; rot: rotation speed in rad/s. Returns the cursor move in pixels.
+  function slideUpdate(s, t, ax, ay, az, upZ, rot, speed) {
+    const dt = s.last === null ? 0 : Math.min(Math.max(t - s.last, 0.004), 0.05);
+    s.last = t;
+    if (upZ < TT.FLAT || Math.abs(az) > TT.LIFT_AZ || rot > TT.LIFT_ROT) {     // lifted, tilted or pressed
+      slideStop(s); s.settleUntil = t + 0.15; s.quietSince = null; return [0, 0];
+    }
+    if (t < s.settleUntil) return [0, 0];
+    const a = Math.hypot(ax, ay);
+    if (a < TT.QUIET_A && rot < TT.QUIET_ROT) {
+      if (s.quietSince === null) s.quietSince = t;
+      const wait = Math.hypot(s.vx, s.vy) < 0.03 ? TT.QUIET_S : TT.QUIET_S_FAST;
+      if (t - s.quietSince >= wait) { slideStop(s, t); return [0, 0]; }           // resting: speed is exactly 0
+    } else s.quietSince = null;
+    if (!s.moving) {
+      const backwards = t < s.blockUntil && ax * s.bx + ay * s.by < 0;
+      if (a < (backwards ? TT.A_RESTART : TT.A_START)) return [0, 0];
+      s.moving = true;
+    }
+    s.vx += (Math.abs(ax) > TT.A_DEAD ? ax : 0) * dt;
+    s.vy += (Math.abs(ay) > TT.A_DEAD ? ay : 0) * dt;
+    if (Math.hypot(s.vx, s.vy) > Math.hypot(s.px, s.py)) { s.px = s.vx; s.py = s.vy; }
+    if (s.vx * s.px + s.vy * s.py < 0) { slideStop(s, t); return [0, 0]; }       // braking overshot: stroke over
+    const mmS = Math.hypot(s.vx, s.vy) * 1000;
+    const k = 10 * speed * (0.6 + 0.8 * Math.min(mmS / 300, 1));                 // pixels per mm, faster = farther
+    return [s.vx * dt * 1000 * k, -s.vy * dt * 1000 * k];
+  }
+
+  let slide = newSlide(), gravitySign = 0, gravityEst = null;
+  function onMotion(e) {
+    if (S.pointing !== 'table') return;
+    const aig = e.accelerationIncludingGravity;
+    if (aig && aig.z != null) {
+      // Browsers disagree on the sign of these readings (iPhones report them inverted). Lying flat, screen up,
+      // gravity has to read +9.8 on z: that tells which way round this browser reports them.
+      if (upZ > TT.FLAT && Math.abs(aig.z) > 8) gravitySign = Math.sign(aig.z);
+      const g = [aig.x, aig.y, aig.z];
+      gravityEst = gravityEst ? gravityEst.map((v, i) => v + 0.03 * (g[i] - v)) : g;
+    }
+    if (!gravitySign) return;
+    let ax, ay, az;
+    const acc = e.acceleration;
+    if (acc && acc.x != null) { ax = acc.x; ay = acc.y; az = acc.z; }
+    else if (aig && gravityEst) { ax = aig.x - gravityEst[0]; ay = aig.y - gravityEst[1]; az = aig.z - gravityEst[2]; }
+    else return;
+    const rr = e.rotationRate;
+    const rot = rr ? Math.hypot(rr.alpha || 0, rr.beta || 0, rr.gamma || 0) * D : 0;
+    const [dx, dy] = slideUpdate(slide, performance.now() / 1000, gravitySign * ax, gravitySign * ay,
+                                 gravitySign * az, upZ, rot, S.speed);
+    if ((!dx && !dy) || S.paused || performance.now() < freezeUntil) return;
+    move(S.flipx ? -dx : dx, S.flipy ? -dy : dy);
   }
 
   // ---- left / right buttons (hold = drag) ----
@@ -507,6 +599,7 @@ PAGE = r"""<!doctype html>
       try { el.setPointerCapture(e.pointerId); } catch (_) {}
       if (held[b]) return;
       held[b] = true; el.classList.add('on');
+      undoWobble();
       freezeUntil = performance.now() + 150;                   // pressing wobbles the phone: don't let that move the cursor
       send({ t: 'd', b });
       if (navigator.vibrate) navigator.vibrate(8);
@@ -552,6 +645,20 @@ PAGE = r"""<!doctype html>
     pause.textContent = S.paused ? 'Resume motion' : 'Pause motion';
     pause.classList.toggle('paused', S.paused);
   });
+  const modeButton = $('mode');
+  function showMode() {
+    const table = S.pointing === 'table';
+    modeButton.innerHTML = table ? 'Table mouse<small>slide it flat on the table</small>'
+                                 : 'Air mouse<small>aim it at the screen</small>';
+    modeButton.classList.toggle('table', table);
+  }
+  modeButton.addEventListener('click', () => {
+    S.pointing = S.pointing === 'air' ? 'table' : 'air';
+    save('pointing', S.pointing);
+    prev = null; slide = newSlide();
+    showMode();
+  });
+  showMode();
   const speed = $('speed');
   speed.value = S.speed;
   speed.addEventListener('input', () => { S.speed = +speed.value; save('speed', S.speed); });
@@ -576,8 +683,10 @@ PAGE = r"""<!doctype html>
     msg.textContent = '';
     if (!window.isSecureContext) { msg.textContent = 'Open this page with the https:// link printed on the computer.'; return; }
     try {
-      const DOE = window.DeviceOrientationEvent;
-      if (DOE && typeof DOE.requestPermission === 'function' && await DOE.requestPermission() !== 'granted') throw 0;
+      // iPhone: ask for motion access (both calls must happen right inside the tap).
+      const asks = [window.DeviceOrientationEvent, window.DeviceMotionEvent]
+        .filter(C => C && typeof C.requestPermission === 'function').map(C => C.requestPermission());
+      if ((await Promise.all(asks)).some(r => r !== 'granted')) throw 0;
     } catch (e) {
       msg.textContent = 'Motion access was refused. Reload and tap Allow (on iPhone, close and reopen Safari first).';
       return;
@@ -585,6 +694,7 @@ PAGE = r"""<!doctype html>
     started = true;
     $('start').style.display = 'none';
     window.addEventListener('deviceorientation', onOrientation);
+    window.addEventListener('devicemotion', onMotion);
     keepAwake();
     connect();
     setInterval(ping, 1000);

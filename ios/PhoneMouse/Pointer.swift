@@ -9,12 +9,17 @@ final class Pointer {
     var flipX = false
     var flipY = false
     var paused = false
+    /// false: air mouse (aim the phone). true: table mouse (the phone lies flat and slides like a mouse).
+    var tableMode = false {
+        didSet { slide = Slide(); aimWithTop = nil; lastTimestamp = nil }
+    }
     var onMove: ((Double, Double) -> Void)?
 
     private let motion = CMMotionManager()
     private var aimWithTop: Bool?
     private var lastTimestamp: TimeInterval?
     private var frozenUntil: CFTimeInterval = 0
+    private var slide = Slide()
 
     var isAvailable: Bool { motion.isDeviceMotionAvailable }
 
@@ -37,6 +42,20 @@ final class Pointer {
     }
 
     private func update(_ data: CMDeviceMotion) {
+        if tableMode {
+            let g = data.gravity, u = data.userAcceleration, r = data.rotationRate
+            let gLength = max((g.x * g.x + g.y * g.y + g.z * g.z).squareRoot(), 1e-6)
+            // CoreMotion reports acceleration the other way round (lying still, gravity reads -1 on z), so the
+            // phone's real acceleration is minus userAcceleration. Converted from g to m/s2.
+            let (dx, dy) = slide.update(t: data.timestamp, ax: -u.x * 9.81, ay: -u.y * 9.81, az: -u.z * 9.81,
+                                        upZ: -g.z / gLength, rot: (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot(),
+                                        speed: speed)
+            if (dx != 0 || dy != 0) && !paused && CACurrentMediaTime() >= frozenUntil {
+                onMove?(flipX ? -dx : dx, flipY ? -dy : dy)
+            }
+            return
+        }
+
         let dt = min(max(data.timestamp - (lastTimestamp ?? data.timestamp), 0.004), 0.1)
         lastTimestamp = data.timestamp
 
@@ -71,5 +90,76 @@ final class Pointer {
         let k = 60 * speed * (0.25 + 0.75 * min(rate / 120, 1))
         let dx = -h * dt * k, dy = -v * dt * k
         onMove?(flipX ? -dx : dx, flipY ? -dy : dy)
+    }
+}
+
+/// Table mode. Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the
+/// accelerometer: acceleration is added up into a speed while the phone slides, and the speed goes back to exactly
+/// zero as soon as it rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing.
+/// Same algorithm and numbers as the web page (tuned on simulated slides).
+private struct Slide {
+    static let aDead = 0.05, aStart = 0.25, aRestart = 0.9, quietA = 0.15, quietRot = 0.15
+    static let quietS = 0.08, quietSFast = 0.25, blockS = 0.4, liftAz = 1.5, liftRot = 0.6, flat = 0.966
+
+    var vx = 0.0, vy = 0.0, px = 0.0, py = 0.0
+    var moving = false
+    var last: Double?
+    var quietSince: Double?
+    var settleUntil = 0.0, blockUntil = 0.0, bx = 0.0, by = 0.0
+
+    mutating func stop(at t: Double? = nil) {
+        let peak = (px * px + py * py).squareRoot()
+        if let t, peak > 0.02 {      // a real stroke just ended: its braking must not start a move back
+            bx = px / peak
+            by = py / peak
+            blockUntil = t + Slide.blockS
+        }
+        vx = 0; vy = 0; px = 0; py = 0
+        moving = false
+    }
+
+    /// t in s; ax, ay, az: real acceleration in m/s2 (x right, y towards the top edge, z out of the screen);
+    /// upZ: 1 when lying flat; rot: rotation speed in rad/s. Returns the cursor move in pixels.
+    mutating func update(t: Double, ax: Double, ay: Double, az: Double, upZ: Double, rot: Double,
+                         speed: Double) -> (Double, Double) {
+        let dt = last.map { min(max(t - $0, 0.004), 0.05) } ?? 0
+        last = t
+        if upZ < Slide.flat || abs(az) > Slide.liftAz || rot > Slide.liftRot {    // lifted, tilted or pressed
+            stop()
+            settleUntil = t + 0.15
+            quietSince = nil
+            return (0, 0)
+        }
+        if t < settleUntil { return (0, 0) }
+        let a = (ax * ax + ay * ay).squareRoot()
+        if a < Slide.quietA && rot < Slide.quietRot {
+            let since = quietSince ?? t
+            quietSince = since
+            let wait = (vx * vx + vy * vy).squareRoot() < 0.03 ? Slide.quietS : Slide.quietSFast
+            if t - since >= wait {                                                 // resting: speed is exactly 0
+                stop(at: t)
+                return (0, 0)
+            }
+        } else {
+            quietSince = nil
+        }
+        if !moving {
+            let backwards = t < blockUntil && ax * bx + ay * by < 0
+            if a < (backwards ? Slide.aRestart : Slide.aStart) { return (0, 0) }
+            moving = true
+        }
+        vx += (abs(ax) > Slide.aDead ? ax : 0) * dt
+        vy += (abs(ay) > Slide.aDead ? ay : 0) * dt
+        if (vx * vx + vy * vy).squareRoot() > (px * px + py * py).squareRoot() {
+            px = vx
+            py = vy
+        }
+        if vx * px + vy * py < 0 {                                                 // braking overshot: stroke over
+            stop(at: t)
+            return (0, 0)
+        }
+        let mmPerS = (vx * vx + vy * vy).squareRoot() * 1000
+        let k = 10 * speed * (0.6 + 0.8 * min(mmPerS / 300, 1))                    // pixels per mm, faster = farther
+        return (vx * dt * 1000 * k, -vy * dt * 1000 * k)
     }
 }

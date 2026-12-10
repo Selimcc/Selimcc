@@ -8,6 +8,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     private let pointer = Pointer()
     private let defaults = UserDefaults.standard
     private var held = Set<String>()
+    private var recentMoves: [(t: CFTimeInterval, dx: Double, dy: Double)] = []
 
     // The camera scans the QR code, and has to keep running: iOS only hands the volume buttons
     // to an app that is using its camera.
@@ -30,6 +31,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     private lazy var leftButton = makeButton("L", size: 26, weight: .semibold)
     private lazy var rightButton = makeButton("R", size: 26, weight: .semibold)
     private lazy var pauseButton = makeButton("Pause motion")
+    private lazy var modeButton = makeButton("")
     private lazy var flipXButton = makeButton("Flip ↔", size: 13)
     private lazy var flipYButton = makeButton("Flip ↕", size: 13)
     private lazy var pairButton = makeButton("Pair", size: 13)
@@ -42,7 +44,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         wireControls()
 
         link.onStatus = { [weak self] text, ok in self?.setStatus(text, ok) }
-        pointer.onMove = { [weak self] dx, dy in self?.link.send(["t": "m", "dx": dx, "dy": dy]) }
+        pointer.onMove = { [weak self] dx, dy in self?.move(dx, dy) }
         setUpVolumeButtons()
 
         if let computer = defaults.url(forKey: "computer") {
@@ -96,6 +98,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
 
     private func press(_ button: String) {
         guard held.insert(button).inserted else { return }
+        undoWobble()
         pointer.freeze(for: 0.15)                          // pressing wobbles the phone: keep the cursor still
         link.send(["t": "d", "b": button])
         paint(button, pressed: true)
@@ -106,6 +109,29 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         pointer.freeze(for: 0.08)
         link.send(["t": "u", "b": button])
         paint(button, pressed: false)
+    }
+
+    /// Every cursor move goes through here, so a click can undo the last few pixels (see undoWobble).
+    private func move(_ dx: Double, _ dy: Double) {
+        let now = CACurrentMediaTime()
+        recentMoves.append((t: now, dx: dx, dy: dy))
+        recentMoves.removeAll { now - $0.t > 0.2 }
+        link.send(["t": "m", "dx": dx, "dy": dy])
+    }
+
+    /// Pressing a button nudges the phone a split second before the press registers. If the cursor only moved a
+    /// little in that moment, put it back, so the click lands where you were pointing.
+    private func undoWobble() {
+        let now = CACurrentMediaTime()
+        var sx = 0.0, sy = 0.0
+        for item in recentMoves where now - item.t <= 0.15 {
+            sx += item.dx
+            sy += item.dy
+        }
+        recentMoves.removeAll()
+        if (sx != 0 || sy != 0) && (sx * sx + sy * sy).squareRoot() <= 80 {
+            link.send(["t": "m", "dx": -sx, "dy": -sy])
+        }
     }
 
     private func releaseAll() {
@@ -131,6 +157,26 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             pointer.unfreeze(after: 0.12)
             wheel.layer.borderColor = UIColor.pmEdge.cgColor
         }
+    }
+
+    private func toggleMode() {
+        pointer.tableMode.toggle()
+        defaults.set(pointer.tableMode, forKey: "tableMode")
+        showMode()
+    }
+
+    private func showMode() {
+        let table = pointer.tableMode
+        let centered = NSMutableParagraphStyle()
+        centered.alignment = .center
+        let title = NSMutableAttributedString(string: table ? "Table mouse" : "Air mouse", attributes: [
+            .font: UIFont.systemFont(ofSize: 16, weight: .medium), .foregroundColor: UIColor.white,
+            .paragraphStyle: centered])
+        title.append(NSAttributedString(string: table ? "\nslide it flat on the table" : "\naim it at the screen",
+                                        attributes: [.font: UIFont.systemFont(ofSize: 12),
+                                                     .foregroundColor: UIColor.pmMuted, .paragraphStyle: centered]))
+        modeButton.setAttributedTitle(title, for: .normal)
+        modeButton.layer.borderColor = (table ? UIColor.pmAccent : UIColor.pmEdge).cgColor
     }
 
     private func togglePause() {
@@ -225,6 +271,10 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         rightButton.addAction(UIAction { [weak self] _ in self?.release("r") }, for: up)
         wheel.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:))))
         pauseButton.addAction(UIAction { [weak self] _ in self?.togglePause() }, for: .touchUpInside)
+        modeButton.titleLabel?.numberOfLines = 2
+        modeButton.addAction(UIAction { [weak self] _ in self?.toggleMode() }, for: .touchUpInside)
+        pointer.tableMode = defaults.bool(forKey: "tableMode")
+        showMode()
 
         speedSlider.minimumValue = 0.3
         speedSlider.maximumValue = 3
@@ -307,7 +357,10 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         footer.spacing = 8
         footer.alignment = .center
 
-        let column = UIStackView(arrangedSubviews: [header, pad, pauseButton, footer])
+        let row = UIStackView(arrangedSubviews: [modeButton, pauseButton])
+        row.spacing = 8
+        row.distribution = .fillEqually
+        let column = UIStackView(arrangedSubviews: [header, pad, row, footer])
         column.axis = .vertical
         column.spacing = 10
         view.addSubview(column)
@@ -342,7 +395,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             leftButton.widthAnchor.constraint(equalTo: rightButton.widthAnchor),
             wheelLabel.centerXAnchor.constraint(equalTo: wheel.centerXAnchor),
             wheelLabel.centerYAnchor.constraint(equalTo: wheel.centerYAnchor),
-            pauseButton.heightAnchor.constraint(equalToConstant: 76),
+            row.heightAnchor.constraint(equalToConstant: 76),
             flipXButton.widthAnchor.constraint(equalToConstant: 64),
             flipYButton.widthAnchor.constraint(equalToConstant: 64),
             pairButton.widthAnchor.constraint(equalToConstant: 56),
