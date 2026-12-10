@@ -1,4 +1,5 @@
 import CoreMotion
+import Foundation
 import QuartzCore
 import simd
 
@@ -95,17 +96,20 @@ final class Pointer {
 
 /// Table mode. Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the
 /// accelerometer: acceleration is added up into a speed while the phone slides, and the speed goes back to exactly
-/// zero as soon as it rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing.
+/// zero as soon as it rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing; turning
+/// it while it slides is fine. Thresholds follow the noise measured while the phone rests.
 /// Same algorithm and numbers as the web page (tuned on simulated slides).
 private struct Slide {
     static let aDead = 0.05, aStart = 0.25, aRestart = 0.9, quietA = 0.15, quietRot = 0.15
-    static let quietS = 0.08, quietSFast = 0.25, blockS = 0.4, liftAz = 1.5, liftRot = 0.6, flat = 0.966
+    static let quietS = 0.08, quietSFast = 0.25, blockS = 0.4, liftAz = 1.5, flat = 0.966
+    static let noise0 = 0.03, dampAfter = 0.04, dampTau = 0.15
 
     var vx = 0.0, vy = 0.0, px = 0.0, py = 0.0
     var moving = false
     var last: Double?
     var quietSince: Double?
     var settleUntil = 0.0, blockUntil = 0.0, bx = 0.0, by = 0.0
+    var noise2 = Slide.noise0 * Slide.noise0      // resting noise level (variance per axis), learnt on the fly
 
     mutating func stop(at t: Double? = nil) {
         let peak = (px * px + py * py).squareRoot()
@@ -124,7 +128,7 @@ private struct Slide {
                          speed: Double) -> (Double, Double) {
         let dt = last.map { min(max(t - $0, 0.004), 0.05) } ?? 0
         last = t
-        if upZ < Slide.flat || abs(az) > Slide.liftAz || rot > Slide.liftRot {    // lifted, tilted or pressed
+        if upZ < Slide.flat || abs(az) > Slide.liftAz {                            // lifted, tilted or pressed
             stop()
             settleUntil = t + 0.15
             quietSince = nil
@@ -132,11 +136,23 @@ private struct Slide {
         }
         if t < settleUntil { return (0, 0) }
         let a = (ax * ax + ay * ay).squareRoot()
-        if a < Slide.quietA && rot < Slide.quietRot {
+        if !moving && a < 0.3 {                                                    // learn the resting noise
+            noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - noise2)
+        }
+        let sigma = min(noise2.squareRoot(), 0.08)          // thresholds scale with it (noisier phone/desk = higher)
+        let aDead = max(Slide.aDead, 2 * sigma), aStart = max(Slide.aStart, 6 * sigma)
+        let aRestart = max(Slide.aRestart, 10 * sigma), quietA = max(Slide.quietA, 4 * sigma)
+        if a < quietA && rot < Slide.quietRot {
             let since = quietSince ?? t
             quietSince = since
+            let calm = t - since
+            if calm >= Slide.dampAfter {                                           // calm: let the speed fade
+                let fade = exp(-dt / Slide.dampTau)
+                vx *= fade
+                vy *= fade
+            }
             let wait = (vx * vx + vy * vy).squareRoot() < 0.03 ? Slide.quietS : Slide.quietSFast
-            if t - since >= wait {                                                 // resting: speed is exactly 0
+            if calm >= wait {                                                      // resting: speed is exactly 0
                 stop(at: t)
                 return (0, 0)
             }
@@ -145,11 +161,11 @@ private struct Slide {
         }
         if !moving {
             let backwards = t < blockUntil && ax * bx + ay * by < 0
-            if a < (backwards ? Slide.aRestart : Slide.aStart) { return (0, 0) }
+            if a < (backwards ? aRestart : aStart) { return (0, 0) }
             moving = true
         }
-        vx += (abs(ax) > Slide.aDead ? ax : 0) * dt
-        vy += (abs(ay) > Slide.aDead ? ay : 0) * dt
+        vx += (abs(ax) > aDead ? ax : 0) * dt
+        vy += (abs(ay) > aDead ? ay : 0) * dt
         if (vx * vx + vy * vy).squareRoot() > (px * px + py * py).squareRoot() {
             px = vx
             py = vy

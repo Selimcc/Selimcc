@@ -4,7 +4,8 @@ Use your phone as an air mouse: aim it to move your computer's cursor, click wit
 
 - `phone_mouse.py` runs on the computer (Windows, macOS, Linux/X11) and moves the real cursor.
 - Any phone can open the web page it serves (on-screen buttons, nothing to install).
-- The iPhone app in `ios/` adds the hardware buttons: **Vol+ = left click, Vol− = right click, hold = drag**.
+- The iPhone app in `ios/` adds the hardware buttons: **Vol+ = left click, Vol− = right click** (to drag, hold L on
+  the screen).
 
 ## 1. Computer
 
@@ -45,11 +46,17 @@ With a free Apple ID the app stops opening after 7 days: install it again, or tu
 Start `phone_mouse.py`, open the app and scan the QR code. Hold the phone like a TV remote (or upright like a
 camera) and turn it to move the cursor.
 
-- Vol+ = left click, Vol− = right click, hold = drag
+- Vol+ = left click, Vol− = right click (to drag, hold L on the screen)
 - On screen: L / R buttons, a scroll strip, Air/Table mode, Pause motion, Speed, Flip (if an axis feels reversed),
   Pair (scan again)
 - Table mode: lay the phone flat and slide it like a mouse (forward = up, back = down, sideways, diagonals); lift it
   to reposition. With no sensor that sees the table, the slide is estimated from the accelerometer: clear moves
   work best, very slow creeping is less precise.
-- The camera stays on while the app is open (green dot): iOS only gives the volume buttons to an app that is
-  using its camera. The power button can't be used by any app.
+- iOS gives apps no direct access to the volume buttons, so the app watches the system volume and puts it straight
+  back after each press. The camera is only used to scan the QR code. The power button can't be used by any app.
+
+### Tuning the table mode on real data
+
+In the web page (Safari), switch to Table mode and tap **Record**: a 40-second guided sequence (slide right, left,
+forward, back, diagonal, slowly, zig-zag, lift, taps...) records the phone's raw motion. The computer saves it as a
+CSV in a `recordings` folder next to `phone_mouse.py`.

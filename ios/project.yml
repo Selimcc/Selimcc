@@ -28,7 +28,7 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIRequiresFullScreen: true
-        NSCameraUsageDescription: iOS only lets an app use the volume buttons while its camera is on. The camera also scans the QR code shown by your computer.
+        NSCameraUsageDescription: The camera scans the QR code shown by phone_mouse.py on your computer.
         NSLocalNetworkUsageDescription: Connects to phone_mouse.py on your computer to move its cursor.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

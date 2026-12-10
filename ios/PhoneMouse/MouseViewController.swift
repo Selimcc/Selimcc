@@ -1,5 +1,4 @@
 import AVFoundation
-import AVKit
 import UIKit
 
 /// The whole app: volume buttons = mouse buttons, gyroscope = cursor, plus on-screen controls.
@@ -10,8 +9,9 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     private var held = Set<String>()
     private var recentMoves: [(t: CFTimeInterval, dx: Double, dy: Double)] = []
 
-    // The camera scans the QR code, and has to keep running: iOS only hands the volume buttons
-    // to an app that is using its camera.
+    private let volumeButtons = VolumeButtons()
+
+    // The camera only runs while scanning the QR code shown by the computer.
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "camera")
     private let qrOutput = AVCaptureMetadataOutput()
@@ -24,7 +24,6 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
 
     private let statusDot = UIView()
     private let statusLabel = UILabel()
-    private let cameraThumb = UIView()
     private let wheel = UIView()
     private let scanner = UIView()
     private let speedSlider = UISlider()
@@ -45,7 +44,8 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
 
         link.onStatus = { [weak self] text, ok in self?.setStatus(text, ok) }
         pointer.onMove = { [weak self] dx, dy in self?.move(dx, dy) }
-        setUpVolumeButtons()
+        volumeButtons.onPress = { [weak self] button in self?.click(button) }
+        volumeButtons.install(in: view)
 
         if let computer = defaults.url(forKey: "computer") {
             showScanner(false)
@@ -54,7 +54,6 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             showScanner(true)
             setStatus("Not paired yet", false)
         }
-        startCamera()
         if pointer.isAvailable { pointer.start() } else { setStatus("This phone has no gyroscope", false) }
 
         _ = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
@@ -76,25 +75,14 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         CATransaction.commit()
     }
 
-    // MARK: Volume buttons
-
-    private func setUpVolumeButtons() {
-        // Apple's hardware-button API for camera apps (iOS 17.2+). Volume up = left click,
-        // volume down = right click, holding = dragging. The volume itself no longer changes.
-        let buttons = AVCaptureEventInteraction(primary: { [weak self] event in
-            self?.hardwareButton("r", event.phase)             // volume down
-        }, secondary: { [weak self] event in
-            self?.hardwareButton("l", event.phase)             // volume up
-        })
-        view.addInteraction(buttons)
-        if #available(iOS 26.0, *) { AVCaptureEventInteraction.defaultCaptureSoundDisabled = true }
-    }
-
-    private func hardwareButton(_ button: String, _ phase: AVCaptureEventPhase) {
-        if phase == .began { press(button) } else { release(button) }    // .ended or .cancelled
-    }
-
     // MARK: Clicks
+
+    /// A volume-button press is a whole click: iOS doesn't say when the button is let go (to drag, hold L on screen).
+    private func click(_ button: String) {
+        guard !held.contains(button) else { return }
+        press(button)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.release(button) }
+    }
 
     private func press(_ button: String) {
         guard held.insert(button).inserted else { return }
@@ -185,16 +173,30 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         pauseButton.backgroundColor = pointer.paused ? UIColor.pmPaused : UIColor.pmPanel
     }
 
-    // MARK: Camera (QR code, and keeping the volume buttons)
+    // MARK: Camera (only while scanning the QR code)
+
+    private func showScanner(_ on: Bool) {
+        scanning = on
+        scanner.isHidden = !on
+        cancelScanButton.isHidden = defaults.url(forKey: "computer") == nil
+        view.setNeedsLayout()
+        if on {
+            startCamera()
+        } else {
+            sessionQueue.async { [self] in
+                if session.isRunning { session.stopRunning() }
+            }
+        }
+    }
 
     private func startCamera() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            configureCamera()
+            runCamera()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
-                    if granted { self.configureCamera() } else { self.cameraRefused() }
+                    if granted { self.runCamera() } else { self.cameraRefused() }
                 }
             }
         default:
@@ -203,42 +205,27 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     }
 
     private func cameraRefused() {
-        setStatus("Camera is off: allow it in Settings > Phone Mouse (the volume buttons need it)", false)
+        setStatus("Camera is off: allow it in Settings > Phone Mouse to scan the QR code", false)
     }
 
-    private func configureCamera() {
-        let wantsQR = scanning
+    private func runCamera() {
+        guard scanning else { return }
         sessionQueue.async { [self] in
-            session.beginConfiguration()
-            if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
-            if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
-               let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
-                session.addInput(input)
+            if session.inputs.isEmpty {
+                session.beginConfiguration()
+                if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+                if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+                   let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
+                    session.addInput(input)
+                }
+                if session.canAddOutput(qrOutput) {
+                    session.addOutput(qrOutput)
+                    qrOutput.setMetadataObjectsDelegate(self, queue: .main)
+                    if qrOutput.availableMetadataObjectTypes.contains(.qr) { qrOutput.metadataObjectTypes = [.qr] }
+                }
+                session.commitConfiguration()
             }
-            let photo = AVCapturePhotoOutput()             // never used: makes this a regular capture session
-            if session.canAddOutput(photo) { session.addOutput(photo) }
-            if session.canAddOutput(qrOutput) {
-                session.addOutput(qrOutput)
-                qrOutput.setMetadataObjectsDelegate(self, queue: .main)
-                let canScan = qrOutput.availableMetadataObjectTypes.contains(.qr)
-                qrOutput.metadataObjectTypes = wantsQR && canScan ? [.qr] : []
-            }
-            session.commitConfiguration()
-            session.startRunning()
-        }
-    }
-
-    private func showScanner(_ on: Bool) {
-        scanning = on
-        scanner.isHidden = !on
-        cancelScanButton.isHidden = defaults.url(forKey: "computer") == nil
-        preview.removeFromSuperlayer()
-        let host = on ? scanner : cameraThumb
-        host.layer.insertSublayer(preview, at: 0)
-        view.setNeedsLayout()
-        sessionQueue.async { [self] in
-            let canScan = qrOutput.availableMetadataObjectTypes.contains(.qr)
-            qrOutput.metadataObjectTypes = on && canScan ? [.qr] : []
+            if !session.isRunning { session.startRunning() }
         }
     }
 
@@ -330,10 +317,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         statusLabel.textColor = UIColor.pmMuted
         statusLabel.font = UIFont.systemFont(ofSize: 13)
         statusLabel.numberOfLines = 2
-        cameraThumb.backgroundColor = UIColor.pmPanel
-        cameraThumb.layer.cornerRadius = 10
-        cameraThumb.clipsToBounds = true
-        let header = UIStackView(arrangedSubviews: [statusDot, statusLabel, cameraThumb])
+        let header = UIStackView(arrangedSubviews: [statusDot, statusLabel])
         header.spacing = 8
         header.alignment = .center
 
@@ -375,6 +359,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         scanStack.axis = .vertical
         scanStack.spacing = 14
         scanner.backgroundColor = UIColor.black
+        scanner.layer.insertSublayer(preview, at: 0)
         scanner.addSubview(scanStack)
         view.addSubview(scanner)
 
@@ -389,8 +374,6 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             column.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
             statusDot.widthAnchor.constraint(equalToConstant: 9),
             statusDot.heightAnchor.constraint(equalToConstant: 9),
-            cameraThumb.widthAnchor.constraint(equalToConstant: 40),
-            cameraThumb.heightAnchor.constraint(equalToConstant: 40),
             wheel.widthAnchor.constraint(equalToConstant: 60),
             leftButton.widthAnchor.constraint(equalTo: rightButton.widthAnchor),
             wheelLabel.centerXAnchor.constraint(equalTo: wheel.centerXAnchor),

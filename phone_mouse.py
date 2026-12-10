@@ -25,6 +25,7 @@ taking over your mouse.
 import argparse
 import asyncio
 import contextlib
+import csv
 import datetime
 import ipaddress
 import json
@@ -93,6 +94,38 @@ def num(value, limit=5000.0):
     return max(-limit, min(limit, f)) if math.isfinite(f) else 0.0
 
 
+class Recorder:
+    """Saves the phone's raw motion data during the guided recording (Record button in table mode), so the table
+    mode can be tuned on real data. One CSV per recording, in a "recordings" folder next to this script."""
+
+    COLUMNS = ["t_ms", "step", "ax", "ay", "az", "gx", "gy", "gz", "rot_a", "rot_b", "rot_g", "beta", "gamma"]
+
+    def __init__(self, folder):
+        self.folder, self.file, self.writer, self.path = folder, None, None, None
+
+    def write(self, rows):
+        if not isinstance(rows, list):
+            return
+        if self.file is None:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            self.path = self.folder / time.strftime("table-recording-%Y%m%d-%H%M%S.csv")
+            self.file = open(self.path, "w", newline="")
+            self.writer = csv.writer(self.file)
+            self.writer.writerow(self.COLUMNS)
+            print("Recording the phone's motion...", flush=True)
+        for row in rows[:500]:
+            if isinstance(row, list) and len(row) == len(self.COLUMNS):
+                label = "".join(c for c in str(row[1]) if c.isalnum() or c in "-_")[:20]
+                values = ["" if v is None else round(num(v, 1e7), 5) for v in row]
+                self.writer.writerow([values[0], label] + values[2:])
+
+    def close(self):
+        if self.file:
+            self.file.close()
+            print(f"Recording saved: {self.path}", flush=True)
+            self.file = None
+
+
 class Bridge:
     """Turns the phone's messages into mouse actions."""
 
@@ -104,6 +137,7 @@ class Bridge:
         self.fx = self.fy = self.fs = 0.0  # sub-pixel / sub-notch remainders
         self.held = set()
         self.last_seen = time.monotonic()
+        self.recorder = Recorder(Path(__file__).resolve().parent / "recordings")
 
     def handle(self, raw):
         self.last_seen = time.monotonic()
@@ -149,6 +183,10 @@ class Bridge:
                 amount = steps * self.SCROLL_STEP
                 self.fs -= amount
                 self.mouse.scroll(0, amount if self.SCROLL_STEP < 1 else int(amount))
+        elif kind == "rec":  # raw motion rows from the guided recording
+            self.recorder.write(item.get("rows"))
+        elif kind == "rec_end":
+            self.recorder.close()
         # "p" is a keep-alive ping: nothing to do
 
     def release_all(self):
@@ -378,6 +416,15 @@ PAGE = r"""<!doctype html>
   #go { padding:16px 52px; font-size:18px; font-weight:600; background:var(--accent); border-color:var(--accent);
         color:#fff; }
   #msg { color:#ff8c7c; min-height:1.4em; }
+  #rec { display:none; }
+  body.table #rec { display:inline-block; }
+  #recbox { position:fixed; inset:0; z-index:8; background:var(--bg); display:none; flex-direction:column;
+            align-items:center; justify-content:center; gap:16px; padding:28px; text-align:center; }
+  #recstep { font-size:13px; color:var(--muted); }
+  #recsay { font-size:24px; font-weight:650; line-height:1.3; }
+  #recbar { width:80%; height:6px; border-radius:3px; background:var(--edge); overflow:hidden; }
+  #recbar div { height:100%; width:0; background:var(--accent); }
+  #recstop { padding:12px 32px; }
 </style>
 </head>
 <body>
@@ -391,7 +438,14 @@ PAGE = r"""<!doctype html>
 <footer>
   <span>Speed</span><input id="speed" type="range" min="0.3" max="3" step="0.1">
   <button class="chip" id="flipx">Flip &harr;</button><button class="chip" id="flipy">Flip &varr;</button>
+  <button class="chip" id="rec">Record</button>
 </footer>
+<div id="recbox">
+  <p id="recstep"></p>
+  <p id="recsay"></p>
+  <div id="recbar"><div></div></div>
+  <button id="recstop">Cancel</button>
+</div>
 <div id="start">
   <h1>Phone Mouse</h1>
   <p>Air mouse: hold the phone like a TV remote and turn it. Table mouse: lay it flat on the table and slide it.</p>
@@ -472,11 +526,13 @@ PAGE = r"""<!doctype html>
     };
   }
 
-  let axis = null, prev = null, freezeUntil = 0, sensorSeen = false, upZ = 1;
+  let axis = null, prev = null, freezeUntil = 0, sensorSeen = false, upZ = 1, beta = null, gamma = null;
+  let recording = null;                                        // guided recording in progress (see Record)
 
   // Every cursor move goes through here, so a click can undo the last few pixels (see undoWobble).
   const recent = [];
   function move(dx, dy) {
+    if (recording) return;                                     // the cursor stays put during a recording
     const now = performance.now();
     recent.push([now, dx, dy]);
     while (recent.length && now - recent[0][0] > 200) recent.shift();
@@ -496,6 +552,7 @@ PAGE = r"""<!doctype html>
     if (e.alpha == null || e.beta == null || e.gamma == null) return;
     sensorSeen = true;
     upZ = Math.cos(e.beta * D) * Math.cos(e.gamma * D);       // 1 = lying flat, screen up (used by table mode)
+    beta = e.beta; gamma = e.gamma;
     const now = performance.now();
     const v = aims(e.alpha, e.beta, e.gamma);
     // Aim with the top edge when the phone is held flat, with the back when it's held upright: whichever is
@@ -525,11 +582,13 @@ PAGE = r"""<!doctype html>
   // ---- table mode: the phone lies flat and slides like a mouse ----
   // Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the accelerometer:
   // acceleration is added up into a speed while the phone slides, and the speed is set back to exactly zero as
-  // soon as the phone rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing.
+  // soon as the phone rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing;
+  // turning it while it slides is fine. Thresholds follow the noise measured while the phone rests.
   const TT = { A_DEAD: 0.05, A_START: 0.25, A_RESTART: 0.9, QUIET_A: 0.15, QUIET_ROT: 0.15, QUIET_S: 0.08,
-               QUIET_S_FAST: 0.25, BLOCK_S: 0.4, LIFT_AZ: 1.5, LIFT_ROT: 0.6, FLAT: 0.966 };
+               QUIET_S_FAST: 0.25, BLOCK_S: 0.4, LIFT_AZ: 1.5, FLAT: 0.966, NOISE0: 0.03, DAMP_AFTER: 0.04,
+               DAMP_TAU: 0.15 };
   const newSlide = () => ({ vx: 0, vy: 0, px: 0, py: 0, moving: false, last: null, quietSince: null,
-                            settleUntil: 0, blockUntil: 0, bx: 0, by: 0 });
+                            settleUntil: 0, blockUntil: 0, bx: 0, by: 0, noise2: TT.NOISE0 * TT.NOISE0 });
   function slideStop(s, t) {
     const peak = Math.hypot(s.px, s.py);
     if (t !== undefined && peak > 0.02) {           // a real stroke just ended: its braking must not start a move back
@@ -542,23 +601,31 @@ PAGE = r"""<!doctype html>
   function slideUpdate(s, t, ax, ay, az, upZ, rot, speed) {
     const dt = s.last === null ? 0 : Math.min(Math.max(t - s.last, 0.004), 0.05);
     s.last = t;
-    if (upZ < TT.FLAT || Math.abs(az) > TT.LIFT_AZ || rot > TT.LIFT_ROT) {     // lifted, tilted or pressed
+    if (upZ < TT.FLAT || Math.abs(az) > TT.LIFT_AZ) {                         // lifted, tilted or pressed
       slideStop(s); s.settleUntil = t + 0.15; s.quietSince = null; return [0, 0];
     }
     if (t < s.settleUntil) return [0, 0];
     const a = Math.hypot(ax, ay);
-    if (a < TT.QUIET_A && rot < TT.QUIET_ROT) {
+    if (!s.moving && a < 0.3) s.noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - s.noise2);  // learn the resting noise
+    const sigma = Math.min(Math.sqrt(s.noise2), 0.08);           // thresholds scale with it (noisier = higher)
+    const aDead = Math.max(TT.A_DEAD, 2 * sigma), aStart = Math.max(TT.A_START, 6 * sigma);
+    const aRestart = Math.max(TT.A_RESTART, 10 * sigma), quietA = Math.max(TT.QUIET_A, 4 * sigma);
+    if (a < quietA && rot < TT.QUIET_ROT) {
       if (s.quietSince === null) s.quietSince = t;
+      const calm = t - s.quietSince;
+      if (calm >= TT.DAMP_AFTER) {                               // calm: let the speed fade (limits overshoot)
+        const fade = Math.exp(-dt / TT.DAMP_TAU); s.vx *= fade; s.vy *= fade;
+      }
       const wait = Math.hypot(s.vx, s.vy) < 0.03 ? TT.QUIET_S : TT.QUIET_S_FAST;
-      if (t - s.quietSince >= wait) { slideStop(s, t); return [0, 0]; }           // resting: speed is exactly 0
+      if (calm >= wait) { slideStop(s, t); return [0, 0]; }                       // resting: speed is exactly 0
     } else s.quietSince = null;
     if (!s.moving) {
       const backwards = t < s.blockUntil && ax * s.bx + ay * s.by < 0;
-      if (a < (backwards ? TT.A_RESTART : TT.A_START)) return [0, 0];
+      if (a < (backwards ? aRestart : aStart)) return [0, 0];
       s.moving = true;
     }
-    s.vx += (Math.abs(ax) > TT.A_DEAD ? ax : 0) * dt;
-    s.vy += (Math.abs(ay) > TT.A_DEAD ? ay : 0) * dt;
+    s.vx += (Math.abs(ax) > aDead ? ax : 0) * dt;
+    s.vy += (Math.abs(ay) > aDead ? ay : 0) * dt;
     if (Math.hypot(s.vx, s.vy) > Math.hypot(s.px, s.py)) { s.px = s.vx; s.py = s.vy; }
     if (s.vx * s.px + s.vy * s.py < 0) { slideStop(s, t); return [0, 0]; }       // braking overshot: stroke over
     const mmS = Math.hypot(s.vx, s.vy) * 1000;
@@ -568,8 +635,13 @@ PAGE = r"""<!doctype html>
 
   let slide = newSlide(), gravitySign = 0, gravityEst = null;
   function onMotion(e) {
-    if (S.pointing !== 'table') return;
     const aig = e.accelerationIncludingGravity;
+    if (recording) {
+      const acc = e.acceleration || {}, g = aig || {}, rr = e.rotationRate || {};
+      recording.rows.push([Math.round(performance.now() - recording.start), recording.label, acc.x, acc.y, acc.z,
+                           g.x, g.y, g.z, rr.alpha, rr.beta, rr.gamma, beta, gamma]);
+    }
+    if (S.pointing !== 'table') return;
     if (aig && aig.z != null) {
       // Browsers disagree on the sign of these readings (iPhones report them inverted). Lying flat, screen up,
       // gravity has to read +9.8 on z: that tells which way round this browser reports them.
@@ -648,6 +720,7 @@ PAGE = r"""<!doctype html>
   const modeButton = $('mode');
   function showMode() {
     const table = S.pointing === 'table';
+    document.body.classList.toggle('table', table);
     modeButton.innerHTML = table ? 'Table mouse<small>slide it flat on the table</small>'
                                  : 'Air mouse<small>aim it at the screen</small>';
     modeButton.classList.toggle('table', table);
@@ -667,6 +740,58 @@ PAGE = r"""<!doctype html>
     el.classList.toggle('on', S[key]);
     el.addEventListener('click', () => { S[key] = !S[key]; save(key, S[key]); el.classList.toggle('on', S[key]); });
   }
+
+  // ---- guided recording: raw motion data saved on the computer, to tune the table mode on real data ----
+  const STEPS = [
+    ['rest', 'Lay the phone flat on the table and let go', 4],
+    ['right', 'Slide it RIGHT about 10 cm, then stop', 3],
+    ['left', 'Slide it LEFT about 10 cm, then stop', 3],
+    ['forward', 'Slide it FORWARD (away from you) about 10 cm', 3],
+    ['back', 'Slide it BACK (towards you) about 10 cm', 3],
+    ['diagonal', 'Slide it diagonally: forward and to the right', 3],
+    ['slow', 'Slide it SLOWLY to the right: 10 cm in 2 seconds', 4],
+    ['zigzag', 'Quick small moves: right, left, right, left', 4],
+    ['turn', 'Slide it to the right while turning it a little', 3],
+    ['lift', 'Lift it, move it in the air, put it back down', 4],
+    ['taps', 'Tap the screen a few times', 3],
+    ['rest2', "Let go and don't touch it", 3],
+  ];
+  const TOTAL = STEPS.reduce((sum, st) => sum + st[2], 0);
+  function stopRecording(done) {
+    if (!recording) return;
+    clearInterval(recording.timer);
+    if (recording.rows.length) send({ t: 'rec', rows: recording.rows });
+    send({ t: 'rec_end' });
+    recording = null; slide = newSlide();
+    if (done) {
+      $('recstep').textContent = 'Done';
+      $('recsay').textContent = 'Saved on the computer, in the "recordings" folder next to phone_mouse.py';
+      $('recstop').textContent = 'Close';
+    } else $('recbox').style.display = 'none';
+  }
+  $('rec').addEventListener('click', () => {
+    if (!started) return;
+    $('recbox').style.display = 'flex'; $('recstop').textContent = 'Cancel';
+    recording = { start: performance.now(), label: STEPS[0][0], rows: [], timer: 0, sent: 0 };
+    const tick = () => {
+      const elapsed = (performance.now() - recording.start) / 1000;
+      if (elapsed >= TOTAL) { stopRecording(true); return; }
+      let t = elapsed, i = 0;
+      while (t >= STEPS[i][2]) { t -= STEPS[i][2]; i++; }
+      recording.label = STEPS[i][0];
+      $('recstep').textContent = 'Step ' + (i + 1) + ' of ' + STEPS.length + ' · ' + Math.ceil(STEPS[i][2] - t) + ' s';
+      $('recsay').textContent = STEPS[i][1];
+      $('recbar').firstElementChild.style.width = (100 * elapsed / TOTAL) + '%';
+      if (performance.now() - recording.sent > 300 && recording.rows.length) {      // stream it in small batches
+        send({ t: 'rec', rows: recording.rows }); recording.rows = []; recording.sent = performance.now();
+      }
+    };
+    tick();
+    recording.timer = setInterval(tick, 100);
+  });
+  $('recstop').addEventListener('click', () => {
+    if (recording) stopRecording(false); else $('recbox').style.display = 'none';
+  });
 
   // ---- start: needs a tap (the iPhone asks for motion access) and keeps the screen awake ----
   let started = false;
