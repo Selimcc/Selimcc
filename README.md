@@ -46,6 +46,10 @@ Start `phone_mouse.py`, open the app and scan the QR code. Hold the phone like a
 camera) and turn it to move the cursor.
 
 - Vol+ = left click, Vol− = right click, hold = drag
-- On screen: L / R buttons, a scroll strip, Pause motion, Speed, Flip (if an axis feels reversed), Pair (scan again)
+- On screen: L / R buttons, a scroll strip, Air/Table mode, Pause motion, Speed, Flip (if an axis feels reversed),
+  Pair (scan again)
+- Table mode: lay the phone flat and slide it like a mouse (forward = up, back = down, sideways, diagonals); lift it
+  to reposition. With no sensor that sees the table, the slide is estimated from the accelerometer: clear moves
+  work best, very slow creeping is less precise.
 - The camera stays on while the app is open (green dot): iOS only gives the volume buttons to an app that is
   using its camera. The power button can't be used by any app.
