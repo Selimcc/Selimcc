@@ -50,7 +50,7 @@ final class Pointer {
             // phone's real acceleration is minus userAcceleration. Converted from g to m/s2.
             let (dx, dy) = slide.update(t: data.timestamp, ax: -u.x * 9.81, ay: -u.y * 9.81, az: -u.z * 9.81,
                                         upZ: -g.z / gLength, rot: (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot(),
-                                        speed: speed)
+                                        wz: r.z, speed: speed)
             if (dx != 0 || dy != 0) && !paused && CACurrentMediaTime() >= frozenUntil {
                 onMove?(flipX ? -dx : dx, flipY ? -dy : dy)
             }
@@ -96,52 +96,67 @@ final class Pointer {
 
 /// Table mode. Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the
 /// accelerometer: acceleration is added up into a speed while the phone slides, and the speed goes back to exactly
-/// zero as soon as it rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing; turning
-/// it while it slides is fine. Thresholds follow the noise measured while the phone rests.
-/// Same algorithm and numbers as the web page (tuned on simulated slides).
+/// zero as soon as it rests. Tuned on a real recording (iPhone 15 without a case): the phone turns a lot while it
+/// slides, so the speed is turned along with it (gyroscope z); it rocks on its camera bump, and those jolts are let
+/// through instead of cutting the slide short. Lifting it (to reposition, like a mouse) or tapping the screen moves
+/// nothing. Thresholds follow the noise measured while the phone rests.
+/// Same algorithm and numbers as the web page.
 private struct Slide {
-    static let aDead = 0.05, aStart = 0.25, aRestart = 0.9, quietA = 0.15, quietRot = 0.15
-    static let quietS = 0.08, quietSFast = 0.25, blockS = 0.4, liftAz = 1.5, flat = 0.966
-    static let noise0 = 0.03, dampAfter = 0.04, dampTau = 0.15
+    static let aStart = 0.25, aRestart = 0.9, quietA = 0.15, quietRot = 0.15
+    static let quietS = 0.08, quietSFast = 0.25, blockS = 0.4, tapAz = 1.5, tapS = 0.15, joltS = 0.15
+    static let flat = 0.966, noise0 = 0.03, dampAfter = 0.04, dampTau = 0.15, onsetTau = 0.15
 
-    var vx = 0.0, vy = 0.0, px = 0.0, py = 0.0
+    var vx = 0.0, vy = 0.0
+    var ox = 0.0, oy = 0.0            // speed gathered from the onset of a push, before it was strong enough
+    var peak = 0.0                    // top speed of the current stroke
+    var rx = 0.0, ry = 0.0            // recent direction of travel (speed smoothed over ~0.1 s)
     var moving = false
     var last: Double?
     var quietSince: Double?
     var settleUntil = 0.0, blockUntil = 0.0, bx = 0.0, by = 0.0
     var noise2 = Slide.noise0 * Slide.noise0      // resting noise level (variance per axis), learnt on the fly
+    var joltUntil = 0.0, jx = 0.0, jy = 0.0       // jolt under way, and the speed when it hit
 
-    mutating func stop(at t: Double? = nil) {
-        let peak = (px * px + py * py).squareRoot()
-        if let t, peak > 0.02 {      // a real stroke just ended: its braking must not start a move back
-            bx = px / peak
-            by = py / peak
+    mutating func stop(at t: Double) {
+        let recent = (rx * rx + ry * ry).squareRoot()
+        if peak > 0.02 && recent > 0 {   // a real stroke just ended: its braking must not start a move back
+            bx = rx / recent
+            by = ry / recent
             blockUntil = t + Slide.blockS
         }
-        vx = 0; vy = 0; px = 0; py = 0
+        vx = 0; vy = 0; rx = 0; ry = 0; peak = 0; ox = 0; oy = 0; joltUntil = 0
         moving = false
     }
 
     /// t in s; ax, ay, az: real acceleration in m/s2 (x right, y towards the top edge, z out of the screen);
-    /// upZ: 1 when lying flat; rot: rotation speed in rad/s. Returns the cursor move in pixels.
-    mutating func update(t: Double, ax: Double, ay: Double, az: Double, upZ: Double, rot: Double,
+    /// upZ: 1 when lying flat; rot: rotation speed in rad/s; wz: turn rate around z in rad/s (counter-clockwise
+    /// seen from above). Returns the cursor move in pixels.
+    mutating func update(t: Double, ax: Double, ay: Double, az: Double, upZ: Double, rot: Double, wz: Double,
                          speed: Double) -> (Double, Double) {
         let dt = last.map { min(max(t - $0, 0.004), 0.05) } ?? 0
         last = t
-        if upZ < Slide.flat || abs(az) > Slide.liftAz {                            // lifted, tilted or pressed
-            stop()
+        if upZ < Slide.flat {                                                      // lifted or tilted
+            stop(at: t)
             settleUntil = t + 0.15
             quietSince = nil
             return (0, 0)
         }
         if t < settleUntil { return (0, 0) }
+        if abs(az) > Slide.tapAz {
+            if !moving {                                                           // a tap while resting
+                settleUntil = t + Slide.tapS
+                return (0, 0)
+            }
+            if t >= joltUntil { jx = vx; jy = vy }                                 // a jolt while sliding
+            joltUntil = t + Slide.joltS
+        }
         let a = (ax * ax + ay * ay).squareRoot()
-        if !moving && a < 0.3 {                                                    // learn the resting noise
+        if !moving && a < 0.3 && rot < Slide.quietRot {                            // learn the resting noise
             noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - noise2)
         }
         let sigma = min(noise2.squareRoot(), 0.08)          // thresholds scale with it (noisier phone/desk = higher)
-        let aDead = max(Slide.aDead, 2 * sigma), aStart = max(Slide.aStart, 6 * sigma)
-        let aRestart = max(Slide.aRestart, 10 * sigma), quietA = max(Slide.quietA, 4 * sigma)
+        let aStart = max(Slide.aStart, 6 * sigma), aRestart = max(Slide.aRestart, 10 * sigma)
+        let quietA = max(Slide.quietA, 4 * sigma)
         if a < quietA && rot < Slide.quietRot {
             let since = quietSince ?? t
             quietSince = since
@@ -153,27 +168,50 @@ private struct Slide {
             }
             let wait = (vx * vx + vy * vy).squareRoot() < 0.03 ? Slide.quietS : Slide.quietSFast
             if calm >= wait {                                                      // resting: speed is exactly 0
-                stop(at: t)
+                if moving { stop(at: t) }
                 return (0, 0)
             }
         } else {
             quietSince = nil
         }
         if !moving {
+            // Remember the beginning of the push (it fades, so resting noise adds up to nothing).
+            let fade = exp(-dt / Slide.onsetTau)
+            ox = ox * fade + ax * dt
+            oy = oy * fade + ay * dt
+            if a < quietA { ox = 0; oy = 0 }
             let backwards = t < blockUntil && ax * bx + ay * by < 0
             if a < (backwards ? aRestart : aStart) { return (0, 0) }
             moving = true
+            if ox * ax + oy * ay > 0 {                    // the slide started a little earlier: count that part
+                vx = ox - ax * dt
+                vy = oy - ay * dt
+            }
         }
-        vx += (abs(ax) > aDead ? ax : 0) * dt
-        vy += (abs(ay) > aDead ? ay : 0) * dt
-        if (vx * vx + vy * vy).squareRoot() > (px * px + py * py).squareRoot() {
-            px = vx
-            py = vy
+        // Speed in the phone's frame: add the push, and turn the speed the other way when the phone turns.
+        let c = cos(wz * dt), s = sin(wz * dt)
+        let qx = c * vx + s * vy, qy = -s * vx + c * vy
+        vx = qx + ax * dt
+        vy = qy + ay * dt
+        let stopped: Bool
+        if t < joltUntil {               // shaken: its ups and downs cancel out, so just keep adding them up
+            (jx, jy) = (c * jx + s * jy, -s * jx + c * jy)
+            stopped = false
+        } else if joltUntil > 0 {        // shaking over: going against the speed it had before = stopped meanwhile
+            stopped = vx * jx + vy * jy < 0
+            joltUntil = 0
+        } else {                         // the speed went through zero: braking overshot, stroke over
+            stopped = vx * qx + vy * qy < 0
         }
-        if vx * px + vy * py < 0 {                                                 // braking overshot: stroke over
+        if stopped {
             stop(at: t)
             return (0, 0)
         }
+        let mix = min(dt / 0.1, 1)
+        (rx, ry) = (c * rx + s * ry, -s * rx + c * ry)
+        rx += mix * (vx - rx)
+        ry += mix * (vy - ry)
+        peak = max(peak, (vx * vx + vy * vy).squareRoot())
         let mmPerS = (vx * vx + vy * vy).squareRoot() * 1000
         let k = 10 * speed * (0.6 + 0.8 * min(mmPerS / 300, 1))                    // pixels per mm, faster = farther
         return (vx * dt * 1000 * k, -vy * dt * 1000 * k)

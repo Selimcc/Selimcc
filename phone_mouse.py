@@ -582,34 +582,43 @@ PAGE = r"""<!doctype html>
   // ---- table mode: the phone lies flat and slides like a mouse ----
   // Unlike a mouse, a phone has no sensor that sees the table, so the slide is worked out from the accelerometer:
   // acceleration is added up into a speed while the phone slides, and the speed is set back to exactly zero as
-  // soon as the phone rests. Lifting it (to reposition, like a mouse) or pressing the screen moves nothing;
-  // turning it while it slides is fine. Thresholds follow the noise measured while the phone rests.
-  const TT = { A_DEAD: 0.05, A_START: 0.25, A_RESTART: 0.9, QUIET_A: 0.15, QUIET_ROT: 0.15, QUIET_S: 0.08,
-               QUIET_S_FAST: 0.25, BLOCK_S: 0.4, LIFT_AZ: 1.5, FLAT: 0.966, NOISE0: 0.03, DAMP_AFTER: 0.04,
-               DAMP_TAU: 0.15 };
-  const newSlide = () => ({ vx: 0, vy: 0, px: 0, py: 0, moving: false, last: null, quietSince: null,
-                            settleUntil: 0, blockUntil: 0, bx: 0, by: 0, noise2: TT.NOISE0 * TT.NOISE0 });
+  // soon as the phone rests. Tuned on a real recording: the phone turns a lot while it slides, so the speed is
+  // turned along with it (gyroscope z); it rocks on its camera bump, and those jolts no longer cut the slide short.
+  // Lifting it (to reposition, like a mouse) or tapping the screen moves nothing. Thresholds follow the noise
+  // measured while the phone rests.
+  const TT = { A_START: 0.25, A_RESTART: 0.9, QUIET_A: 0.15, QUIET_ROT: 0.15, QUIET_S: 0.08, QUIET_S_FAST: 0.25,
+               BLOCK_S: 0.4, TAP_AZ: 1.5, TAP_S: 0.15, JOLT_S: 0.15, FLAT: 0.966, NOISE0: 0.03, DAMP_AFTER: 0.04,
+               DAMP_TAU: 0.15, ONSET_TAU: 0.15 };
+  const newSlide = () => ({ vx: 0, vy: 0, ox: 0, oy: 0, peak: 0, rx: 0, ry: 0, moving: false, last: null,
+                            quietSince: null, settleUntil: 0, blockUntil: 0, bx: 0, by: 0,
+                            noise2: TT.NOISE0 * TT.NOISE0, joltUntil: 0, jx: 0, jy: 0 });
   function slideStop(s, t) {
-    const peak = Math.hypot(s.px, s.py);
-    if (t !== undefined && peak > 0.02) {           // a real stroke just ended: its braking must not start a move back
-      s.bx = s.px / peak; s.by = s.py / peak; s.blockUntil = t + TT.BLOCK_S;
+    const recent = Math.hypot(s.rx, s.ry);
+    if (s.peak > 0.02 && recent > 0) {      // a real stroke just ended: its braking must not start a move back
+      s.bx = s.rx / recent; s.by = s.ry / recent; s.blockUntil = t + TT.BLOCK_S;
     }
-    s.vx = s.vy = s.px = s.py = 0; s.moving = false;
+    s.vx = s.vy = s.rx = s.ry = s.peak = s.ox = s.oy = s.joltUntil = 0; s.moving = false;
   }
   // t in s; ax, ay, az: real acceleration in m/s2 (x right, y towards the top edge, z out of the screen);
-  // upZ: 1 when flat; rot: rotation speed in rad/s. Returns the cursor move in pixels.
-  function slideUpdate(s, t, ax, ay, az, upZ, rot, speed) {
+  // upZ: 1 when flat; rot: rotation speed in rad/s; wz: turn rate around z in rad/s (counter-clockwise seen from
+  // above). Returns the cursor move in pixels.
+  function slideUpdate(s, t, ax, ay, az, upZ, rot, wz, speed) {
     const dt = s.last === null ? 0 : Math.min(Math.max(t - s.last, 0.004), 0.05);
     s.last = t;
-    if (upZ < TT.FLAT || Math.abs(az) > TT.LIFT_AZ) {                         // lifted, tilted or pressed
-      slideStop(s); s.settleUntil = t + 0.15; s.quietSince = null; return [0, 0];
+    if (upZ < TT.FLAT) {                                                        // lifted or tilted
+      slideStop(s, t); s.settleUntil = t + 0.15; s.quietSince = null; return [0, 0];
     }
     if (t < s.settleUntil) return [0, 0];
+    if (Math.abs(az) > TT.TAP_AZ) {
+      if (!s.moving) { s.settleUntil = t + TT.TAP_S; return [0, 0]; }           // a tap while resting
+      if (t >= s.joltUntil) { s.jx = s.vx; s.jy = s.vy; }                       // a jolt while sliding
+      s.joltUntil = t + TT.JOLT_S;
+    }
     const a = Math.hypot(ax, ay);
-    if (!s.moving && a < 0.3) s.noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - s.noise2);  // learn the resting noise
+    if (!s.moving && a < 0.3 && rot < TT.QUIET_ROT) s.noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - s.noise2);
     const sigma = Math.min(Math.sqrt(s.noise2), 0.08);           // thresholds scale with it (noisier = higher)
-    const aDead = Math.max(TT.A_DEAD, 2 * sigma), aStart = Math.max(TT.A_START, 6 * sigma);
-    const aRestart = Math.max(TT.A_RESTART, 10 * sigma), quietA = Math.max(TT.QUIET_A, 4 * sigma);
+    const aStart = Math.max(TT.A_START, 6 * sigma), aRestart = Math.max(TT.A_RESTART, 10 * sigma);
+    const quietA = Math.max(TT.QUIET_A, 4 * sigma);
     if (a < quietA && rot < TT.QUIET_ROT) {
       if (s.quietSince === null) s.quietSince = t;
       const calm = t - s.quietSince;
@@ -617,17 +626,32 @@ PAGE = r"""<!doctype html>
         const fade = Math.exp(-dt / TT.DAMP_TAU); s.vx *= fade; s.vy *= fade;
       }
       const wait = Math.hypot(s.vx, s.vy) < 0.03 ? TT.QUIET_S : TT.QUIET_S_FAST;
-      if (calm >= wait) { slideStop(s, t); return [0, 0]; }                       // resting: speed is exactly 0
+      if (calm >= wait) { if (s.moving) slideStop(s, t); return [0, 0]; }        // resting: speed is exactly 0
     } else s.quietSince = null;
     if (!s.moving) {
+      const fade = Math.exp(-dt / TT.ONSET_TAU);                  // remember the beginning of the push
+      s.ox = s.ox * fade + ax * dt; s.oy = s.oy * fade + ay * dt;
+      if (a < quietA) s.ox = s.oy = 0;
       const backwards = t < s.blockUntil && ax * s.bx + ay * s.by < 0;
       if (a < (backwards ? aRestart : aStart)) return [0, 0];
       s.moving = true;
+      if (s.ox * ax + s.oy * ay > 0) { s.vx = s.ox - ax * dt; s.vy = s.oy - ay * dt; }  // it started a bit earlier
     }
-    s.vx += (Math.abs(ax) > aDead ? ax : 0) * dt;
-    s.vy += (Math.abs(ay) > aDead ? ay : 0) * dt;
-    if (Math.hypot(s.vx, s.vy) > Math.hypot(s.px, s.py)) { s.px = s.vx; s.py = s.vy; }
-    if (s.vx * s.px + s.vy * s.py < 0) { slideStop(s, t); return [0, 0]; }       // braking overshot: stroke over
+    // Speed in the phone's frame: add the push, and turn the speed the other way when the phone turns.
+    const c = Math.cos(wz * dt), sn = Math.sin(wz * dt);
+    const qx = c * s.vx + sn * s.vy, qy = -sn * s.vx + c * s.vy;
+    s.vx = qx + ax * dt; s.vy = qy + ay * dt;
+    let stopped;
+    if (t < s.joltUntil) {              // shaken: its ups and downs cancel out, so just keep adding them up
+      const jx = c * s.jx + sn * s.jy; s.jy = -sn * s.jx + c * s.jy; s.jx = jx; stopped = false;
+    } else if (s.joltUntil > 0) {       // shaking over: going against the speed it had before = stopped meanwhile
+      stopped = s.vx * s.jx + s.vy * s.jy < 0; s.joltUntil = 0;
+    } else stopped = s.vx * qx + s.vy * qy < 0;  // the speed went through zero: braking overshot, stroke over
+    if (stopped) { slideStop(s, t); return [0, 0]; }
+    const mix = Math.min(dt / 0.1, 1);
+    const rx = c * s.rx + sn * s.ry; s.ry = -sn * s.rx + c * s.ry; s.rx = rx;
+    s.rx += mix * (s.vx - s.rx); s.ry += mix * (s.vy - s.ry);
+    s.peak = Math.max(s.peak, Math.hypot(s.vx, s.vy));
     const mmS = Math.hypot(s.vx, s.vy) * 1000;
     const k = 10 * speed * (0.6 + 0.8 * Math.min(mmS / 300, 1));                 // pixels per mm, faster = farther
     return [s.vx * dt * 1000 * k, -s.vy * dt * 1000 * k];
@@ -657,8 +681,11 @@ PAGE = r"""<!doctype html>
     else return;
     const rr = e.rotationRate;
     const rot = rr ? Math.hypot(rr.alpha || 0, rr.beta || 0, rr.gamma || 0) * D : 0;
+    // Turning on the table. iPhones (the ones reporting inverted readings) give the rotation rates around x, y, z
+    // as alpha, beta, gamma, so the turn is gamma; the standard order is z, x, y, so elsewhere it's alpha.
+    const wz = rr ? ((gravitySign < 0 ? rr.gamma : rr.alpha) || 0) * D : 0;
     const [dx, dy] = slideUpdate(slide, performance.now() / 1000, gravitySign * ax, gravitySign * ay,
-                                 gravitySign * az, upZ, rot, S.speed);
+                                 gravitySign * az, upZ, rot, wz, S.speed);
     if ((!dx && !dy) || S.paused || performance.now() < freezeUntil) return;
     move(S.flipx ? -dx : dx, S.flipy ? -dy : dy);
   }

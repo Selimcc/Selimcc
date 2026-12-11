@@ -46,14 +46,18 @@ With a free Apple ID the app stops opening after 7 days: install it again, or tu
 Start `phone_mouse.py`, open the app and scan the QR code. Hold the phone like a TV remote (or upright like a
 camera) and turn it to move the cursor.
 
-- Vol+ = left click, Vol− = right click (to drag, hold L on the screen)
+- Vol+ = left click, Vol− = right click. The line under the status shows how many presses the app received and
+  by which route (camera or volume): if both stay at 0, iOS isn't passing the buttons to the app.
 - On screen: L / R buttons, a scroll strip, Air/Table mode, Pause motion, Speed, Flip (if an axis feels reversed),
   Pair (scan again)
 - Table mode: lay the phone flat and slide it like a mouse (forward = up, back = down, sideways, diagonals); lift it
-  to reposition. With no sensor that sees the table, the slide is estimated from the accelerometer: clear moves
-  work best, very slow creeping is less precise.
-- iOS gives apps no direct access to the volume buttons, so the app watches the system volume and puts it straight
-  back after each press. The camera is only used to scan the QR code. The power button can't be used by any app.
+  to reposition. With no sensor that sees the table, the slide is estimated from the accelerometer and the
+  gyroscope: clear moves work best, very slow creeping is less precise. Turning the phone while it slides is
+  handled. A case with a flat back helps: without one, the phone rocks on its camera bump.
+- iOS gives apps no direct access to the volume buttons. The app tries two routes at once: Apple's camera-button
+  API (it needs the camera running, hence the small preview at the top) and watching the system volume (the app
+  plays silence so that the buttons set its volume, then puts the volume back). The power button can't be used by
+  any app.
 
 ### Tuning the table mode on real data
 
