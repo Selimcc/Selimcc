@@ -3,24 +3,42 @@ import AVKit
 import UIKit
 
 /// Root view that can be first responder: the camera-button events that carry the volume-button presses follow the
-/// responder chain, so the view that holds their interaction has to be in it.
+/// responder chain, so the view that holds their interaction has to be in it. Also reports any hardware "press"
+/// it gets (for the diagnostics).
 final class ResponderView: UIView {
+    var onPress: ((String) -> Void)?
     override var canBecomeFirstResponder: Bool { true }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses { onPress?("press began: type \(press.type.rawValue), key \(press.key?.keyCode.rawValue ?? -1)") }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        for press in presses { onPress?("press ended: type \(press.type.rawValue)") }
+        super.pressesEnded(presses, with: event)
+    }
 }
 
-/// The whole app: gyroscope (or sliding on the table) = cursor, volume buttons and on-screen buttons = clicks.
+/// The whole app: it streams the phone's motion to the computer (which moves the cursor, see phone_mouse.py) and
+/// sends the clicks: volume buttons and on-screen buttons.
 final class MouseViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let link = Link()
-    private let pointer = Pointer()
+    private let motion = MotionStream()
     private let volumeButtons = VolumeButtons()
     private let defaults = UserDefaults.standard
     private var held = Set<String>()
-    private var recentMoves: [(t: CFTimeInterval, dx: Double, dy: Double)] = []
 
-    // The volume buttons can reach the app by two routes; the screen shows which one works on this iPhone.
-    private var cameraRoutePresses = 0
-    private var volumeRoutePresses = 0
-    private var lastCameraRoutePress: CFTimeInterval = 0
+    private var tableMode = false
+    private var paused = false
+    private var speed: Float = 1
+    private var flipX = false
+    private var flipY = false
+
+    // The volume buttons can reach the app by two routes; the screen (and phone_mouse.log) shows which one works.
+    private var seen: [String: Int] = [:]
+    private var lastVolumePress: [String: (time: CFTimeInterval, route: String)] = [:]
+    private var captureInteraction: AVCaptureEventInteraction?
 
     // The camera scans the QR code. It also stays on: iOS only sends volume-button presses to its camera-button
     // API while the camera is running.
@@ -53,7 +71,9 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
     override func loadView() {
-        view = ResponderView()
+        let root = ResponderView()
+        root.onPress = { [weak self] text in self?.diag(text) }
+        view = root
     }
 
     override func viewDidLoad() {
@@ -63,8 +83,13 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         wireControls()
 
         link.onStatus = { [weak self] text, ok in self?.setStatus(text, ok) }
-        pointer.onMove = { [weak self] dx, dy in self?.move(dx, dy) }
+        link.onOpen = { [weak self] in self?.hello() }
+        motion.onSample = { [weak self] text in
+            guard let self, !self.paused, !self.scanning, self.link.isConnected else { return }
+            self.link.sendText(text)
+        }
         setUpVolumeButtons()
+        diag("app started: \(UIDevice.current.model), iOS \(UIDevice.current.systemVersion)")
 
         if let computer = defaults.url(forKey: "computer") {
             showScanner(false)
@@ -74,7 +99,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             setStatus("Not paired yet", false)
         }
         startCamera()
-        if pointer.isAvailable { pointer.start() } else { setStatus("This phone has no gyroscope", false) }
+        if motion.isAvailable { motion.start() } else { setStatus("This phone has no motion sensors", false) }
 
         _ = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
                                                    object: nil, queue: .main) { [weak self] _ in
@@ -100,46 +125,90 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         CATransaction.commit()
     }
 
+    // MARK: Talking to the computer
+
+    /// Sent each time the link (re)opens: the computer starts afresh with this app's settings.
+    private func hello() {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        link.send(["t": "hi", "v": version])
+        sendConfig()
+    }
+
+    private func sendConfig() {
+        link.send(["t": "cfg", "mode": tableMode ? "table" : "air", "paused": paused, "speed": Double(speed),
+                   "fx": flipX, "fy": flipY])
+    }
+
+    /// Diagnostics: written to phone_mouse.log on the computer (kept until the link is up).
+    private func diag(_ text: String) {
+        link.send(["t": "log", "m": text])
+    }
+
     // MARK: Volume buttons
 
     private func setUpVolumeButtons() {
-        // Route 1: Apple's camera-button API (iOS 17.2+). Needs the camera running and this view in the responder
-        // chain. It reports press and release, so holding Vol+ drags.
+        // Route 2: watching the system volume. Works without the camera, but a press is a whole click.
+        volumeButtons.onPress = { [weak self] button in self?.volumeRoute(button) }
+        volumeButtons.onLog = { [weak self] text in self?.diag(text) }
+        volumeButtons.install(in: view)
+        // What iOS itself says about the volume (logged only, to see what reaches the app).
+        for name in ["SystemVolumeDidChange", "AVSystemController_SystemVolumeDidChangeNotification"] {
+            _ = NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil,
+                                                       queue: .main) { [weak self] note in
+                self?.diag("\(name): \(note.userInfo.map { "\($0)" } ?? "")")
+            }
+        }
+        showButtonStats()
+    }
+
+    /// Route 1: Apple's camera-button API (iOS 17.2+). It needs the camera running, this view in the responder
+    /// chain, and to be enabled (it starts off). It reports press and release, so holding Vol+ drags.
+    private func installCameraRoute() {
+        guard captureInteraction == nil else { return }
         let interaction = AVCaptureEventInteraction(primary: { [weak self] event in
             self?.cameraRoute("r", event.phase)                // volume down
         }, secondary: { [weak self] event in
             self?.cameraRoute("l", event.phase)                // volume up
         })
-        view.addInteraction(interaction)
+        interaction.isEnabled = true
         if #available(iOS 26.0, *) { AVCaptureEventInteraction.defaultCaptureSoundDisabled = true }
-
-        // Route 2: watching the system volume. Works without the camera, but a press is a whole click.
-        volumeButtons.onPress = { [weak self] button in self?.volumeRoute(button) }
-        volumeButtons.onProblem = { [weak self] problem in self?.showButtonStats(problem) }
-        volumeButtons.install(in: view)
-        showButtonStats()
+        view.addInteraction(interaction)
+        captureInteraction = interaction
+        view.becomeFirstResponder()
+        diag("camera route: interaction enabled \(interaction.isEnabled), first responder \(view.isFirstResponder), "
+             + "in window \(view.window != nil)")
     }
 
     private func cameraRoute(_ button: String, _ phase: AVCaptureEventPhase) {
-        lastCameraRoutePress = CACurrentMediaTime()
-        if phase == .began {
-            cameraRoutePresses += 1
+        let name = button == "l" ? "Vol+" : "Vol-"
+        switch phase {
+        case .began:
+            seen["camera", default: 0] += 1
+            lastVolumePress[button] = (CACurrentMediaTime(), "camera")
+            diag("camera route: \(name) down")
             showButtonStats()
             press(button)
-        } else {
-            release(button)                                    // .ended or .cancelled
+        case .ended:
+            diag("camera route: \(name) up")
+            release(button)
+        default:
+            diag("camera route: \(name) cancelled")
+            release(button)
         }
     }
 
     private func volumeRoute(_ button: String) {
-        if CACurrentMediaTime() - lastCameraRoutePress < 0.5 { return }   // already handled by the camera route
-        volumeRoutePresses += 1
+        seen["volume", default: 0] += 1
         showButtonStats()
+        if let last = lastVolumePress[button], last.route != "volume", CACurrentMediaTime() - last.time < 0.5 {
+            return                                              // already handled by the camera route
+        }
+        lastVolumePress[button] = (CACurrentMediaTime(), "volume")
         click(button)
     }
 
     private func showButtonStats(_ problem: String? = nil) {
-        var text = "Volume buttons seen: \(cameraRoutePresses) via camera, \(volumeRoutePresses) via volume"
+        var text = "Volume buttons seen: \(seen["camera", default: 0]) via camera, \(seen["volume", default: 0]) via volume"
         if let problem { text += " (\(problem))" }
         buttonsLabel.text = text
     }
@@ -153,42 +222,17 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.release(button) }
     }
 
+    /// The computer steadies the click (puts back the wobble of the press, holds the cursor a moment).
     private func press(_ button: String) {
         guard held.insert(button).inserted else { return }
-        undoWobble()
-        pointer.freeze(for: 0.15)                          // pressing wobbles the phone: keep the cursor still
         link.send(["t": "d", "b": button])
         paint(button, pressed: true)
     }
 
     private func release(_ button: String) {
         guard held.remove(button) != nil else { return }
-        pointer.freeze(for: 0.08)
         link.send(["t": "u", "b": button])
         paint(button, pressed: false)
-    }
-
-    /// Every cursor move goes through here, so a click can undo the last few pixels (see undoWobble).
-    private func move(_ dx: Double, _ dy: Double) {
-        let now = CACurrentMediaTime()
-        recentMoves.append((t: now, dx: dx, dy: dy))
-        recentMoves.removeAll { now - $0.t > 0.2 }
-        link.send(["t": "m", "dx": dx, "dy": dy])
-    }
-
-    /// Pressing a button nudges the phone a split second before the press registers. If the cursor only moved a
-    /// little in that moment, put it back, so the click lands where you were pointing.
-    private func undoWobble() {
-        let now = CACurrentMediaTime()
-        var sx = 0.0, sy = 0.0
-        for item in recentMoves where now - item.t <= 0.15 {
-            sx += item.dx
-            sy += item.dy
-        }
-        recentMoves.removeAll()
-        if (sx != 0 || sy != 0) && (sx * sx + sy * sy).squareRoot() <= 80 {
-            link.send(["t": "m", "dx": -sx, "dy": -sy])
-        }
     }
 
     private func releaseAll() {
@@ -203,43 +247,40 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     @objc private func scrolled(_ pan: UIPanGestureRecognizer) {
         switch pan.state {
         case .began, .changed:
-            if pan.state == .began {
-                pointer.freeze(for: .infinity)             // keep the cursor still while scrolling
-                wheel.layer.borderColor = UIColor.pmAccent.cgColor
-            }
+            if pan.state == .began { wheel.layer.borderColor = UIColor.pmAccent.cgColor }
             let dy = pan.translation(in: wheel).y
             pan.setTranslation(.zero, in: wheel)
             if dy != 0 { link.send(["t": "s", "n": Double(dy) / 22]) }    // finger down = page follows it
         default:
-            pointer.unfreeze(after: 0.12)
             wheel.layer.borderColor = UIColor.pmEdge.cgColor
         }
     }
 
     private func toggleMode() {
-        pointer.tableMode.toggle()
-        defaults.set(pointer.tableMode, forKey: "tableMode")
+        tableMode.toggle()
+        defaults.set(tableMode, forKey: "tableMode")
         showMode()
+        sendConfig()
     }
 
     private func showMode() {
-        let table = pointer.tableMode
         let centered = NSMutableParagraphStyle()
         centered.alignment = .center
-        let title = NSMutableAttributedString(string: table ? "Table mouse" : "Air mouse", attributes: [
+        let title = NSMutableAttributedString(string: tableMode ? "Table mouse" : "Air mouse", attributes: [
             .font: UIFont.systemFont(ofSize: 16, weight: .medium), .foregroundColor: UIColor.white,
             .paragraphStyle: centered])
-        title.append(NSAttributedString(string: table ? "\nslide it flat on the table" : "\naim it at the screen",
+        title.append(NSAttributedString(string: tableMode ? "\nslide it flat on the table" : "\naim it at the screen",
                                         attributes: [.font: UIFont.systemFont(ofSize: 12),
                                                      .foregroundColor: UIColor.pmMuted, .paragraphStyle: centered]))
         modeButton.setAttributedTitle(title, for: .normal)
-        modeButton.layer.borderColor = (table ? UIColor.pmAccent : UIColor.pmEdge).cgColor
+        modeButton.layer.borderColor = (tableMode ? UIColor.pmAccent : UIColor.pmEdge).cgColor
     }
 
     private func togglePause() {
-        pointer.paused.toggle()
-        pauseButton.setTitle(pointer.paused ? "Resume motion" : "Pause motion", for: .normal)
-        pauseButton.backgroundColor = pointer.paused ? UIColor.pmPaused : UIColor.pmPanel
+        paused.toggle()
+        pauseButton.setTitle(paused ? "Resume motion" : "Pause motion", for: .normal)
+        pauseButton.backgroundColor = paused ? UIColor.pmPaused : UIColor.pmPanel
+        sendConfig()
     }
 
     // MARK: Camera (QR code, and the volume buttons' camera route)
@@ -260,14 +301,23 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     }
 
     private func cameraRefused() {
+        diag("camera: not allowed")
         showButtonStats("camera off: allow it in Settings > Phone Mouse")
     }
 
     private func runCamera() {
         let wantsQR = scanning
+        for (name, kind) in [(AVCaptureSession.runtimeErrorNotification, "error"),
+                             (AVCaptureSession.wasInterruptedNotification, "interrupted"),
+                             (AVCaptureSession.interruptionEndedNotification, "back")] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: session, queue: .main) { [weak self] note in
+                self?.diag("camera \(kind): \(note.userInfo.map { "\($0)" } ?? "")")
+            }
+        }
         sessionQueue.async { [self] in
             if session.inputs.isEmpty {
                 session.beginConfiguration()
+                session.automaticallyConfiguresApplicationAudioSession = false   // leave the silent audio alone
                 if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
                    let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
                     session.addInput(input)
@@ -283,6 +333,11 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             let canScan = qrOutput.availableMetadataObjectTypes.contains(.qr)
             qrOutput.metadataObjectTypes = wantsQR && canScan ? [.qr] : []
             if !session.isRunning { session.startRunning() }
+            let state = "running \(session.isRunning), inputs \(session.inputs.count), outputs \(session.outputs.count)"
+            DispatchQueue.main.async {
+                self.diag("camera: \(state)")
+                self.installCameraRoute()
+            }
         }
     }
 
@@ -331,35 +386,38 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         pauseButton.addAction(UIAction { [weak self] _ in self?.togglePause() }, for: .touchUpInside)
         modeButton.titleLabel?.numberOfLines = 2
         modeButton.addAction(UIAction { [weak self] _ in self?.toggleMode() }, for: .touchUpInside)
-        pointer.tableMode = defaults.bool(forKey: "tableMode")
+        tableMode = defaults.bool(forKey: "tableMode")
         showMode()
 
         speedSlider.minimumValue = 0.3
         speedSlider.maximumValue = 3
-        speedSlider.value = defaults.object(forKey: "speed") as? Float ?? 1
+        speed = defaults.object(forKey: "speed") as? Float ?? 1
+        speedSlider.value = speed
         speedSlider.minimumTrackTintColor = UIColor.pmAccent
-        pointer.speed = Double(speedSlider.value)
         speedSlider.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.pointer.speed = Double(self.speedSlider.value)
-            self.defaults.set(self.speedSlider.value, forKey: "speed")
+            self.speed = self.speedSlider.value
+            self.defaults.set(self.speed, forKey: "speed")
+            self.sendConfig()
         }, for: .valueChanged)
 
-        pointer.flipX = defaults.bool(forKey: "flipX")
-        pointer.flipY = defaults.bool(forKey: "flipY")
-        paintChip(flipXButton, on: pointer.flipX)
-        paintChip(flipYButton, on: pointer.flipY)
+        flipX = defaults.bool(forKey: "flipX")
+        flipY = defaults.bool(forKey: "flipY")
+        paintChip(flipXButton, on: flipX)
+        paintChip(flipYButton, on: flipY)
         flipXButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.pointer.flipX.toggle()
-            self.defaults.set(self.pointer.flipX, forKey: "flipX")
-            self.paintChip(self.flipXButton, on: self.pointer.flipX)
+            self.flipX.toggle()
+            self.defaults.set(self.flipX, forKey: "flipX")
+            self.paintChip(self.flipXButton, on: self.flipX)
+            self.sendConfig()
         }, for: .touchUpInside)
         flipYButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.pointer.flipY.toggle()
-            self.defaults.set(self.pointer.flipY, forKey: "flipY")
-            self.paintChip(self.flipYButton, on: self.pointer.flipY)
+            self.flipY.toggle()
+            self.defaults.set(self.flipY, forKey: "flipY")
+            self.paintChip(self.flipYButton, on: self.flipY)
+            self.sendConfig()
         }, for: .touchUpInside)
         pairButton.addAction(UIAction { [weak self] _ in self?.showScanner(true) }, for: .touchUpInside)
         cancelScanButton.addAction(UIAction { [weak self] _ in self?.showScanner(false) }, for: .touchUpInside)

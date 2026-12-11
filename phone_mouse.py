@@ -6,7 +6,8 @@ How it works
   This script serves a web page over your Wi-Fi. The phone opens it (nothing to
   install), the page reads the phone's motion sensors (gyroscope) and sends the
   movement back here, and this script moves the real cursor. Clicks and scroll
-  are big buttons on the phone's screen.
+  are big buttons on the phone's screen. The iPhone app (see README) instead
+  streams its raw sensors, and this script works out the cursor moves itself.
 
 Setup (once)   pip install aiohttp pynput cryptography qrcode
 Run            python phone_mouse.py
@@ -126,6 +127,390 @@ class Recorder:
             self.file = None
 
 
+# --------------------------------------------------------------------------- motion from the iPhone app
+# The iPhone app only streams its raw sensors (100 samples a second); the pointing is worked out here, so it can be
+# tuned in this file without reinstalling the app. (The web page still works it out itself, in its own script.)
+
+def _norm(v):
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return (v[0] / n, v[1] / n, v[2] / n) if n > 1e-9 else (0.0, 0.0, 0.0)
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _alpha(cutoff, dt):
+    """Weight of a new sample in a first-order low-pass filter with this cutoff (Hz)."""
+    return 1.0 / (1.0 + 1.0 / (2 * math.pi * cutoff * dt))
+
+
+class AirPointer:
+    """Air mode: aim the phone at the screen (like a TV remote, or upright like a camera) and turn it; the cursor
+    follows the turn of the aimed direction. The hand's shake is smoothed out: the aimed direction goes through a
+    low-pass filter that is strong while the hand is nearly still and fades as it moves faster (a "1 euro" filter:
+    steady cursor, no lag on quick moves). Slow hand drift barely moves the cursor; quick moves go farther."""
+
+    MIN_CUTOFF = 0.7      # Hz: smoothing while nearly still (hand shake is 4-12 Hz)
+    BETA = 0.06           # Hz per deg/s: less smoothing, so less lag, as the hand moves faster
+    D_CUTOFF = 2.0        # Hz: smoothing of the speed estimate that drives the above
+    SLOW = 1.2            # deg/s: below this the hand is drifting, the cursor doesn't follow
+    PRECISE = 5.0         # deg/s: from here on, the normal (precise) gain
+    LOW_GAIN = 0.25       # gain at precise speeds, as a share of the full gain
+    FULL_RATE = 120.0     # deg/s: full gain from this speed
+    PX_PER_DEG = 60.0     # full gain, before the Speed slider
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.aim_top = None
+        self.last = None
+        self.ax = self.ay = 0.0          # aimed direction, integrated (deg): left / up
+        self.fx = self.fy = None         # the same, smoothed
+        self.sx = self.sy = 0.0          # smoothed angular speed (deg/s)
+
+    def kinematics(self, g, r):
+        """Angular speed of the aimed direction in deg/s (+ = left, + = up), or None if it can't be told."""
+        up = _norm((-g[0], -g[1], -g[2]))                 # CoreMotion's gravity points down
+        top, back = (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)
+        # Aim with whichever of the top edge and the back is nearer horizontal. Only switch once the current
+        # one gets steep, so it doesn't flap when the phone is held at 45 degrees.
+        steep_top, steep_back = abs(_dot(top, up)), abs(_dot(back, up))
+        top_is_best = steep_top <= steep_back
+        use_top = top_is_best if self.aim_top is None else self.aim_top
+        steep_now = steep_top if use_top else steep_back
+        steep_best = steep_top if top_is_best else steep_back
+        if use_top != top_is_best and steep_now > 0.8 and steep_best < steep_now - 0.1:
+            use_top = top_is_best
+        self.aim_top = use_top
+        aim = top if use_top else back
+        left = _cross(up, aim)                              # horizontal, to the left of the aim
+        d = _dot(up, aim)
+        rise = (up[0] - d * aim[0], up[1] - d * aim[1], up[2] - d * aim[2])   # vertical, across the aim
+        if _dot(left, left) <= 0.04 or _dot(rise, rise) <= 0.04:
+            return None
+        sweep = _cross(r, aim)                              # how fast the aimed point moves
+        return _dot(sweep, _norm(left)) * 180 / math.pi, _dot(sweep, _norm(rise)) * 180 / math.pi
+
+    def gain(self, rate):
+        """Share of the full gain at this speed (deg/s): 0 while drifting, LOW_GAIN when precise, 1 when quick."""
+        if rate <= self.SLOW:
+            return 0.0
+        if rate < self.PRECISE:
+            x = (rate - self.SLOW) / (self.PRECISE - self.SLOW)
+            return self.LOW_GAIN * x * x * (3 - 2 * x)
+        return self.LOW_GAIN + (1 - self.LOW_GAIN) * min((rate - self.PRECISE) / (self.FULL_RATE - self.PRECISE), 1.0)
+
+    def update(self, ts, g, r, speed=1.0):
+        """ts: sample time (s); g: gravity (g units); r: rotation rate (rad/s), both in the phone's axes
+        (x right, y towards the top edge, z out of the screen). Returns the cursor move (dx, dy) in pixels."""
+        if self.last is None or not 0 < ts - self.last <= 0.1:   # first sample, or a gap: start afresh
+            self.last = ts
+            self.fx = None
+            return 0.0, 0.0
+        dt = max(ts - self.last, 0.004)
+        self.last = ts
+        k = self.kinematics(g, r)
+        if k is None:
+            return 0.0, 0.0
+        h, v = k
+        self.ax += h * dt
+        self.ay += v * dt
+        if self.fx is None:
+            self.fx, self.fy, self.sx, self.sy = self.ax, self.ay, h, v
+            return 0.0, 0.0
+        a = _alpha(self.D_CUTOFF, dt)
+        self.sx += a * (h - self.sx)
+        self.sy += a * (v - self.sy)
+        a = _alpha(self.MIN_CUTOFF + self.BETA * math.hypot(self.sx, self.sy), dt)
+        dfx, dfy = a * (self.ax - self.fx), a * (self.ay - self.fy)
+        self.fx += dfx
+        self.fy += dfy
+        k = self.PX_PER_DEG * speed * self.gain(math.hypot(dfx, dfy) / dt)
+        return -dfx * k, -dfy * k
+
+
+class TableTracker:
+    """Table mode: the phone lies flat and slides like a mouse. With no sensor that sees the table, the slide is
+    worked out from the accelerometer: acceleration is added up into a speed while the phone slides, and the speed
+    is set back to exactly zero as soon as it rests. Tuned on a real recording (iPhone 15 without a case): the phone
+    turns a lot while it slides, so the speed is turned along with it (gyroscope z); it rocks on its camera bump,
+    and those jolts no longer cut the slide short; every stop blocks the opposite direction for a moment (no
+    snap-back). Lifting it (to reposition, like a mouse) or tapping the screen moves nothing. The web page's script
+    runs the same algorithm."""
+
+    A_START = 0.25     # m/s2: push needed to start moving from rest
+    A_RESTART = 0.9    # m/s2: push needed to go back the way you came, just after a stroke (stops snap-back)
+    QUIET_A = 0.15     # m/s2: below this (and no rotation) for QUIET_S seconds = the phone is resting
+    QUIET_ROT = 0.15   # rad/s
+    QUIET_S = 0.08     # s (resting is confirmed faster when the phone was already slow)
+    QUIET_S_FAST = 0.25  # s: a smooth slide at steady speed also looks quiet, so wait longer before stopping it
+    BLOCK_S = 0.4      # s: after a stop, going the opposite way needs a real push (A_RESTART)
+    TAP_AZ = 1.5       # m/s2: vertical jolt while resting = a tap on the screen
+    TAP_S = 0.15       # s ignored after a tap (the finger nudges the phone)
+    JOLT_S = 0.15      # s: a jolt while sliding (the phone rocking on its camera bump) shakes it this long
+    FLAT = 0.966       # cos(15 deg): flatter than this counts as lying on the table
+    NOISE0 = 0.03      # m/s2: typical resting sensor noise, refined while the phone rests
+    DAMP_AFTER = 0.04  # s of calm before the speed starts fading
+    DAMP_TAU = 0.15    # s: how fast it fades
+    ONSET_TAU = 0.15   # s: memory of the push before it was strong enough to count (so a slide starts at its start)
+
+    def __init__(self):
+        self.vx = self.vy = 0.0
+        self.ox = self.oy = 0.0          # speed gathered from the onset of a push, before it was strong enough
+        self.peak = 0.0                  # top speed of the current stroke
+        self.rx = self.ry = 0.0          # recent direction of travel (speed smoothed over ~0.1 s, turned with the phone)
+        self.moving = False
+        self.last_t = None
+        self.quiet_since = None
+        self.settle_until = 0.0
+        self.block_until = 0.0
+        self.bx = self.by = 0.0          # direction of the last stroke
+        self.noise2 = self.NOISE0 ** 2   # resting noise level (variance per axis), learnt on the fly
+        self.jolt_until = 0.0
+        self.jx = self.jy = 0.0          # speed when the jolt hit (turned with the phone)
+
+    def stop(self, t):
+        recent = math.hypot(self.rx, self.ry)
+        if self.peak > 0.02 and recent > 0:   # a real stroke just ended: don't let its braking start a move back
+            self.bx, self.by = self.rx / recent, self.ry / recent
+            self.block_until = t + self.BLOCK_S
+        self.vx = self.vy = self.rx = self.ry = self.peak = 0.0
+        self.ox = self.oy = 0.0
+        self.jolt_until = 0.0
+        self.moving = False
+
+    def update(self, t, ax, ay, az, up_z, rot, speed=1.0, wz=0.0):
+        """t: seconds. ax, ay, az: real acceleration in m/s2 in the phone's axes (x right, y towards the top
+        edge, z out of the screen). up_z: z of the unit 'up' vector in those axes (1 = flat, screen up).
+        rot: rotation speed in rad/s. wz: turn rate around z (rad/s, counter-clockwise seen from above).
+        Returns the cursor move (dx, dy) in pixels."""
+        dt = 0.0 if self.last_t is None else min(max(t - self.last_t, 0.004), 0.05)
+        self.last_t = t
+
+        if up_z < self.FLAT:                                                   # lifted or tilted
+            self.stop(t)
+            self.settle_until = t + 0.15
+            self.quiet_since = None
+            return 0.0, 0.0
+        if t < self.settle_until:
+            return 0.0, 0.0
+        if abs(az) > self.TAP_AZ:
+            if not self.moving:                                                 # a tap while resting
+                self.settle_until = t + self.TAP_S
+                return 0.0, 0.0
+            if t >= self.jolt_until:                                            # a jolt while sliding
+                self.jx, self.jy = self.vx, self.vy
+            self.jolt_until = t + self.JOLT_S
+
+        a = math.hypot(ax, ay)
+        if not self.moving and a < 0.3 and rot < self.QUIET_ROT:   # learn (slowly) how noisy it is at rest
+            self.noise2 += 0.004 * ((ax * ax + ay * ay) / 2 - self.noise2)
+        sigma = min(math.sqrt(self.noise2), 0.08)          # thresholds scale with it (noisier phone/desk = higher)
+        a_start, a_restart = max(self.A_START, 6 * sigma), max(self.A_RESTART, 10 * sigma)
+        quiet_a = max(self.QUIET_A, 4 * sigma)
+
+        if a < quiet_a and rot < self.QUIET_ROT:
+            if self.quiet_since is None:
+                self.quiet_since = t
+            calm = t - self.quiet_since
+            if calm >= self.DAMP_AFTER:                    # calm: let the speed fade (limits overshoot at stops)
+                fade = math.exp(-dt / self.DAMP_TAU)
+                self.vx *= fade
+                self.vy *= fade
+            wait = self.QUIET_S if math.hypot(self.vx, self.vy) < 0.03 else self.QUIET_S_FAST
+            if calm >= wait:                                                    # resting: speed is exactly 0
+                if self.moving:
+                    self.stop(t)
+                return 0.0, 0.0
+        else:
+            self.quiet_since = None
+
+        if not self.moving:
+            # remember the beginning of the push (it fades, so resting noise adds up to nothing)
+            fade = math.exp(-dt / self.ONSET_TAU)
+            self.ox = self.ox * fade + ax * dt
+            self.oy = self.oy * fade + ay * dt
+            if a < quiet_a:
+                self.ox = self.oy = 0.0
+            backwards = t < self.block_until and ax * self.bx + ay * self.by < 0
+            if a < (a_restart if backwards else a_start):
+                return 0.0, 0.0
+            self.moving = True
+            if self.ox * ax + self.oy * ay > 0:          # the slide started a little earlier: count that part
+                self.vx, self.vy = self.ox - ax * dt, self.oy - ay * dt
+
+        # Speed in the phone's frame: add the push, and turn the speed the other way when the phone turns.
+        turn = wz * dt
+        c, s = math.cos(turn), math.sin(turn)
+        ox, oy = c * self.vx + s * self.vy, -s * self.vx + c * self.vy
+        self.vx, self.vy = ox + ax * dt, oy + ay * dt
+        if t < self.jolt_until:          # shaken: its ups and downs cancel out, so just keep adding them up
+            self.jx, self.jy = c * self.jx + s * self.jy, -s * self.jx + c * self.jy
+            stopped = False
+        elif self.jolt_until > 0:        # shaking over: going against the speed it had before = stopped meanwhile
+            stopped = self.vx * self.jx + self.vy * self.jy < 0
+            self.jolt_until = 0.0
+        else:                            # the speed went through zero: braking overshot, stroke over
+            stopped = self.vx * ox + self.vy * oy < 0
+        if stopped:
+            self.stop(t)
+            return 0.0, 0.0
+        mix = min(dt / 0.1, 1.0)
+        self.rx, self.ry = c * self.rx + s * self.ry, -s * self.rx + c * self.ry
+        self.rx += mix * (self.vx - self.rx)
+        self.ry += mix * (self.vy - self.ry)
+        self.peak = max(self.peak, math.hypot(self.vx, self.vy))
+
+        mm_s = math.hypot(self.vx, self.vy) * 1000
+        k = 10 * speed * (0.6 + 0.8 * min(mm_s / 300, 1))                       # pixels per mm, faster = farther
+        return self.vx * dt * 1000 * k, -self.vy * dt * 1000 * k
+
+
+class SessionLog:
+    """Everything the app streams, one CSV per connection in the "recordings" folder (raw sensors, what the cursor
+    did, button events), to tune the pointing on real use. Capped at 15 minutes a file; the 8 newest are kept."""
+
+    COLUMNS = ["ms", "ts", "gx", "gy", "gz", "ux", "uy", "uz", "rx", "ry", "rz", "mode", "dx", "dy", "event"]
+    MAX_ROWS, KEEP = 15 * 60 * 100, 8
+
+    def __init__(self, folder):
+        self.start = time.monotonic()
+        self.rows = 0
+        self.file = None
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in sorted(folder.glob("session-*.csv"))[:-(self.KEEP - 1)]:
+                with contextlib.suppress(OSError):
+                    old.unlink()
+            self.path = folder / time.strftime("session-%Y%m%d-%H%M%S.csv")
+            self.file = open(self.path, "w", newline="")
+            self.writer = csv.writer(self.file)
+            self.writer.writerow(self.COLUMNS)
+        except OSError as exc:
+            print(f"Can't write the session log: {exc}")
+
+    def row(self, sample=None, mode="", dx=0.0, dy=0.0, event=""):
+        if self.file is None or self.rows >= self.MAX_ROWS:
+            return
+        self.rows += 1
+        ms = round((time.monotonic() - self.start) * 1000, 1)
+        values = [round(v, 5) for v in sample] if sample else [""] * 10
+        self.writer.writerow([ms] + values + [mode, round(dx, 2), round(dy, 2), event])
+
+    def close(self):
+        if self.file:
+            self.file.close()
+            self.file = None
+
+
+class Motion:
+    """Turns the app's raw sensor stream into cursor moves, in air or table mode, and steadies clicks."""
+
+    UNDO_S, UNDO_PX = 0.15, 80.0     # a click puts back the cursor's last moves (pressing wobbles the phone)
+    PRESS_FREEZE_S, RELEASE_FREEZE_S, SCROLL_FREEZE_S = 0.15, 0.08, 0.15
+
+    def __init__(self, move, folder):
+        self.move, self.folder = move, folder
+        self.active = False
+        self.mode, self.paused, self.speed, self.flip_x, self.flip_y = "air", False, 1.0, False, False
+        self.air, self.table = AirPointer(), TableTracker()
+        self.frozen_until = 0.0
+        self.recent = []                 # (time, dx, dy) of the latest cursor moves
+        self.log = None
+        self.last_ts = None
+
+    def start(self):
+        self.stop()
+        self.active = True
+        self.air.reset()
+        self.table = TableTracker()
+        self.frozen_until = 0.0
+        self.recent.clear()
+        self.log = SessionLog(self.folder)
+
+    def stop(self):
+        self.active = False
+        if self.log:
+            self.log.close()
+            self.log = None
+
+    def configure(self, item):
+        mode = "table" if item.get("mode") == "table" else "air"
+        if mode != self.mode:
+            self.air.reset()
+            self.table = TableTracker()
+        self.mode = mode
+        self.paused = bool(item.get("paused"))
+        self.speed = max(0.1, min(5.0, num(item.get("speed"), 5) or 1.0))
+        self.flip_x, self.flip_y = bool(item.get("fx")), bool(item.get("fy"))
+        self.event(f"cfg {mode}{' paused' if self.paused else ''} speed {self.speed:.2f}"
+                   f"{' flipx' if self.flip_x else ''}{' flipy' if self.flip_y else ''}")
+
+    def event(self, text):
+        if self.log:
+            self.log.row(event=text)
+
+    def sample(self, s):
+        if not isinstance(s, list) or len(s) != 10:
+            return
+        ts, gx, gy, gz, ux, uy, uz, rx, ry, rz = (num(v, 1e9) for v in s)
+        if self.last_ts is not None and not 0 < ts - self.last_ts <= 0.2:   # a gap (paused, scanning...)
+            self.air.reset()
+            self.table = TableTracker()
+        self.last_ts = ts
+        if self.mode == "table":
+            g = math.sqrt(gx * gx + gy * gy + gz * gz) or 1.0
+            # CoreMotion reports acceleration the other way round (lying still, gravity reads -1 on z): the
+            # phone's real acceleration is minus userAcceleration. Converted from g to m/s2.
+            dx, dy = self.table.update(ts, -ux * 9.81, -uy * 9.81, -uz * 9.81, -gz / g,
+                                       math.sqrt(rx * rx + ry * ry + rz * rz), self.speed, rz)
+        else:
+            dx, dy = self.air.update(ts, (gx, gy, gz), (rx, ry, rz), self.speed)
+        if self.flip_x:
+            dx = -dx
+        if self.flip_y:
+            dy = -dy
+        now = time.monotonic()
+        if self.paused or now < self.frozen_until:
+            dx = dy = 0.0
+        if self.log:
+            self.log.row([ts, gx, gy, gz, ux, uy, uz, rx, ry, rz], self.mode, dx, dy)
+        if dx or dy:
+            self.move(dx, dy)
+            self.recent.append((now, dx, dy))
+            if len(self.recent) > 60:
+                del self.recent[:30]
+
+    def freeze(self, seconds):
+        self.frozen_until = max(self.frozen_until, time.monotonic() + seconds)
+
+    def before_press(self, button):
+        """Pressing wobbles the phone a split second before the press registers. If the cursor only moved a little
+        in that moment, put it back, so the click lands where you were pointing."""
+        now = time.monotonic()
+        sx = sum(dx for t, dx, dy in self.recent if now - t <= self.UNDO_S)
+        sy = sum(dy for t, dx, dy in self.recent if now - t <= self.UNDO_S)
+        self.recent.clear()
+        if (sx or sy) and math.hypot(sx, sy) <= self.UNDO_PX:
+            self.move(-sx, -sy)
+        self.freeze(self.PRESS_FREEZE_S)
+        self.event(f"press {button}")
+
+    def before_release(self, button):
+        self.freeze(self.RELEASE_FREEZE_S)
+        self.event(f"release {button}")
+
+    def scrolled(self, notches):
+        self.freeze(self.SCROLL_FREEZE_S)
+        self.event(f"scroll {notches:+.2f}")
+
+
 class Bridge:
     """Turns the phone's messages into mouse actions."""
 
@@ -137,7 +522,30 @@ class Bridge:
         self.fx = self.fy = self.fs = 0.0  # sub-pixel / sub-notch remainders
         self.held = set()
         self.last_seen = time.monotonic()
-        self.recorder = Recorder(Path(__file__).resolve().parent / "recordings")
+        here = Path(__file__).resolve().parent
+        self.recorder = Recorder(here / "recordings")
+        self.motion = Motion(self.move_by, here / "recordings")
+        self.log_path = here / "phone_mouse.log"
+        with contextlib.suppress(OSError):
+            if self.log_path.stat().st_size > 2_000_000:
+                self.log_path.replace(here / "phone_mouse.old.log")
+
+    def note(self, text):
+        """Printed, and kept in phone_mouse.log next to this script (what the app reports, connections...)."""
+        print(text, flush=True)
+        with contextlib.suppress(OSError):
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S.%f}"[:-3] + f"  {text}\n")
+
+    def move_by(self, dx, dy):
+        """Moves the cursor; fractions of a pixel are carried over."""
+        self.fx += dx
+        self.fy += dy
+        ix, iy = int(self.fx), int(self.fy)
+        if ix or iy:
+            self.fx -= ix
+            self.fy -= iy
+            self.mouse.move(ix, iy)
 
     def handle(self, raw):
         self.last_seen = time.monotonic()
@@ -158,18 +566,16 @@ class Bridge:
 
     def apply(self, item):
         kind = item.get("t")
-        if kind == "m":  # move, in pixels (fractions are carried over)
-            self.fx += num(item.get("dx"))
-            self.fy += num(item.get("dy"))
-            ix, iy = int(self.fx), int(self.fy)
-            if ix or iy:
-                self.fx -= ix
-                self.fy -= iy
-                self.mouse.move(ix, iy)
+        if kind == "i":  # raw sensor sample from the iPhone app
+            self.motion.sample(item.get("s"))
+        elif kind == "m":  # move, in pixels, worked out by the web page
+            self.move_by(num(item.get("dx")), num(item.get("dy")))
         elif kind in ("d", "u"):  # button down / up
             button = self.buttons.get(item.get("b"))
             if button is None:
                 return
+            if self.motion.active:   # the app leaves steadying the click to this side
+                (self.motion.before_press if kind == "d" else self.motion.before_release)(item.get("b"))
             if kind == "d":
                 self.mouse.press(button)
                 self.held.add(button)
@@ -177,6 +583,8 @@ class Bridge:
                 self.mouse.release(button)
                 self.held.discard(button)
         elif kind == "s":  # scroll, in wheel notches (+ = up)
+            if self.motion.active:
+                self.motion.scrolled(num(item.get("n"), 50))
             self.fs += num(item.get("n"), 50)
             steps = int(self.fs / self.SCROLL_STEP)
             if steps:
@@ -187,6 +595,15 @@ class Bridge:
             self.recorder.write(item.get("rows"))
         elif kind == "rec_end":
             self.recorder.close()
+        elif kind == "hi":  # the iPhone app introduces itself
+            self.motion.start()
+            self.note(f"iPhone app connected (version {str(item.get('v'))[:12]})")
+        elif kind == "cfg":  # the app's settings: mode, pause, speed, flips
+            self.motion.configure(item)
+        elif kind == "log":  # what the app reports (volume buttons, camera, sound...)
+            text = "".join(c if c.isprintable() else " " for c in str(item.get("m")))[:400]
+            self.note(f"app: {text}")
+            self.motion.event(f"log {text[:80]}")
         # "p" is a keep-alive ping: nothing to do
 
     def release_all(self):
@@ -219,7 +636,11 @@ def build_app(bridge, key):
                     bridge.handle(msg.data)
         finally:
             bridge.release_all()
-            print("Phone disconnected")
+            if bridge.motion.active:
+                bridge.motion.stop()
+                bridge.note("iPhone app disconnected")
+            else:
+                print("Phone disconnected")
         return ws
 
     seen_http = set()

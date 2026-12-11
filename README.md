@@ -59,6 +59,16 @@ camera) and turn it to move the cursor.
   plays silence so that the buttons set its volume, then puts the volume back). The power button can't be used by
   any app.
 
+### How the app and the computer share the work
+
+The app only streams the phone's sensors (100 samples a second) and the clicks; `phone_mouse.py` works out the
+cursor moves (air mode with hand-shake smoothing, table mode) and steadies the clicks. So the pointing can be tuned
+by changing `phone_mouse.py`, without reinstalling the app. Next to the script it keeps:
+
+- `phone_mouse.log`: connections and what the app reports (camera, sound, volume buttons seen);
+- `recordings/session-*.csv`: the raw sensors and what the cursor did, one file per connection (the 8 newest are
+  kept, 15 minutes at most each).
+
 ### Tuning the table mode on real data
 
 In the web page (Safari), switch to Table mode and tap **Record**: a 40-second guided sequence (slide right, left,

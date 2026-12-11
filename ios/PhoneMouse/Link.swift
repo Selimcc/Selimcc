@@ -1,8 +1,9 @@
 import Foundation
 
-/// WebSocket link to phone_mouse.py on the computer. Sends the same messages as the web page.
+/// WebSocket link to phone_mouse.py on the computer.
 final class Link: NSObject, URLSessionWebSocketDelegate {
     var onStatus: ((String, Bool) -> Void)?
+    var onOpen: (() -> Void)?            // connected (again): time to say hello and send the settings
 
     private var session: URLSession!
     private var socket: URLSessionWebSocketTask?
@@ -10,6 +11,9 @@ final class Link: NSObject, URLSessionWebSocketDelegate {
     private var host: String?
     private var isOpen = false
     private var unsentReleases: [[String: Any]] = []
+    private var unsentLogs: [[String: Any]] = []
+
+    var isConnected: Bool { isOpen }
 
     override init() {
         super.init()
@@ -32,10 +36,20 @@ final class Link: NSObject, URLSessionWebSocketDelegate {
 
     func send(_ item: [String: Any]) {
         guard isOpen, let socket else {
-            if item["t"] as? String == "u" { unsentReleases.append(item) }   // never lose a button release
+            let kind = item["t"] as? String
+            if kind == "u" { unsentReleases.append(item) }                     // never lose a button release
+            if kind == "log" && unsentLogs.count < 200 { unsentLogs.append(item) }   // nor what the app reports
             return
         }
         write([item], on: socket)
+    }
+
+    /// A message that is already JSON (the sensor stream). Dropped while not connected.
+    func sendText(_ text: String) {
+        guard isOpen, let socket else { return }
+        socket.send(.string(text)) { [weak self] error in
+            if error != nil { DispatchQueue.main.async { self?.lost(socket) } }
+        }
     }
 
     private func open() {
@@ -77,9 +91,14 @@ final class Link: NSObject, URLSessionWebSocketDelegate {
         guard webSocketTask === socket else { return }
         isOpen = true
         onStatus?("Connected to \(host ?? "the computer")", true)
+        onOpen?()
         if !unsentReleases.isEmpty {
             write(unsentReleases, on: webSocketTask)
             unsentReleases.removeAll()
+        }
+        if !unsentLogs.isEmpty {
+            write(unsentLogs, on: webSocketTask)
+            unsentLogs.removeAll()
         }
     }
 

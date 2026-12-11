@@ -4,3 +4,4 @@ ios/PhoneMouse.xcodeproj/
 ios/build/
 ios/Info.plist
 recordings/
+phone_mouse*.log
