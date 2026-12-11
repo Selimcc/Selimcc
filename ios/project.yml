@@ -25,10 +25,14 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIRequiresFullScreen: true
-        NSCameraUsageDescription: The camera scans the QR code shown by phone_mouse.py on your computer.
+        NSCameraUsageDescription: The camera scans the QR code shown by your computer, and stays on so that iOS passes the volume-button presses to the app.
         NSLocalNetworkUsageDescription: Connects to phone_mouse.py on your computer to move its cursor.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

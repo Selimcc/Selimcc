@@ -1,17 +1,29 @@
 import AVFoundation
+import AVKit
 import UIKit
 
-/// The whole app: volume buttons = mouse buttons, gyroscope = cursor, plus on-screen controls.
+/// Root view that can be first responder: the camera-button events that carry the volume-button presses follow the
+/// responder chain, so the view that holds their interaction has to be in it.
+final class ResponderView: UIView {
+    override var canBecomeFirstResponder: Bool { true }
+}
+
+/// The whole app: gyroscope (or sliding on the table) = cursor, volume buttons and on-screen buttons = clicks.
 final class MouseViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     private let link = Link()
     private let pointer = Pointer()
+    private let volumeButtons = VolumeButtons()
     private let defaults = UserDefaults.standard
     private var held = Set<String>()
     private var recentMoves: [(t: CFTimeInterval, dx: Double, dy: Double)] = []
 
-    private let volumeButtons = VolumeButtons()
+    // The volume buttons can reach the app by two routes; the screen shows which one works on this iPhone.
+    private var cameraRoutePresses = 0
+    private var volumeRoutePresses = 0
+    private var lastCameraRoutePress: CFTimeInterval = 0
 
-    // The camera only runs while scanning the QR code shown by the computer.
+    // The camera scans the QR code. It also stays on: iOS only sends volume-button presses to its camera-button
+    // API while the camera is running.
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "camera")
     private let qrOutput = AVCaptureMetadataOutput()
@@ -24,6 +36,8 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
 
     private let statusDot = UIView()
     private let statusLabel = UILabel()
+    private let buttonsLabel = UILabel()
+    private let cameraThumb = UIView()
     private let wheel = UIView()
     private let scanner = UIView()
     private let speedSlider = UISlider()
@@ -36,6 +50,12 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     private lazy var pairButton = makeButton("Pair", size: 13)
     private lazy var cancelScanButton = makeButton("Cancel")
 
+    override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
+
+    override func loadView() {
+        view = ResponderView()
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor.pmBackground
@@ -44,8 +64,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
 
         link.onStatus = { [weak self] text, ok in self?.setStatus(text, ok) }
         pointer.onMove = { [weak self] dx, dy in self?.move(dx, dy) }
-        volumeButtons.onPress = { [weak self] button in self?.click(button) }
-        volumeButtons.install(in: view)
+        setUpVolumeButtons()
 
         if let computer = defaults.url(forKey: "computer") {
             showScanner(false)
@@ -54,17 +73,23 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             showScanner(true)
             setStatus("Not paired yet", false)
         }
+        startCamera()
         if pointer.isAvailable { pointer.start() } else { setStatus("This phone has no gyroscope", false) }
 
         _ = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification,
-                                               object: nil, queue: .main) { [weak self] _ in
+                                                   object: nil, queue: .main) { [weak self] _ in
             self?.releaseAll()
+        }
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                                   object: nil, queue: .main) { [weak self] _ in
+            self?.view.becomeFirstResponder()
         }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true    // keep the screen on while it's a mouse
+        view.becomeFirstResponder()                       // puts the volume-button interaction in the responder chain
     }
 
     override func viewDidLayoutSubviews() {
@@ -75,9 +100,53 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         CATransaction.commit()
     }
 
+    // MARK: Volume buttons
+
+    private func setUpVolumeButtons() {
+        // Route 1: Apple's camera-button API (iOS 17.2+). Needs the camera running and this view in the responder
+        // chain. It reports press and release, so holding Vol+ drags.
+        let interaction = AVCaptureEventInteraction(primary: { [weak self] event in
+            self?.cameraRoute("r", event.phase)                // volume down
+        }, secondary: { [weak self] event in
+            self?.cameraRoute("l", event.phase)                // volume up
+        })
+        view.addInteraction(interaction)
+        if #available(iOS 26.0, *) { AVCaptureEventInteraction.defaultCaptureSoundDisabled = true }
+
+        // Route 2: watching the system volume. Works without the camera, but a press is a whole click.
+        volumeButtons.onPress = { [weak self] button in self?.volumeRoute(button) }
+        volumeButtons.onProblem = { [weak self] problem in self?.showButtonStats(problem) }
+        volumeButtons.install(in: view)
+        showButtonStats()
+    }
+
+    private func cameraRoute(_ button: String, _ phase: AVCaptureEventPhase) {
+        lastCameraRoutePress = CACurrentMediaTime()
+        if phase == .began {
+            cameraRoutePresses += 1
+            showButtonStats()
+            press(button)
+        } else {
+            release(button)                                    // .ended or .cancelled
+        }
+    }
+
+    private func volumeRoute(_ button: String) {
+        if CACurrentMediaTime() - lastCameraRoutePress < 0.5 { return }   // already handled by the camera route
+        volumeRoutePresses += 1
+        showButtonStats()
+        click(button)
+    }
+
+    private func showButtonStats(_ problem: String? = nil) {
+        var text = "Volume buttons seen: \(cameraRoutePresses) via camera, \(volumeRoutePresses) via volume"
+        if let problem { text += " (\(problem))" }
+        buttonsLabel.text = text
+    }
+
     // MARK: Clicks
 
-    /// A volume-button press is a whole click: iOS doesn't say when the button is let go (to drag, hold L on screen).
+    /// A press seen through the volume is a whole click: iOS doesn't say when the button is let go.
     private func click(_ button: String) {
         guard !held.contains(button) else { return }
         press(button)
@@ -173,21 +242,7 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         pauseButton.backgroundColor = pointer.paused ? UIColor.pmPaused : UIColor.pmPanel
     }
 
-    // MARK: Camera (only while scanning the QR code)
-
-    private func showScanner(_ on: Bool) {
-        scanning = on
-        scanner.isHidden = !on
-        cancelScanButton.isHidden = defaults.url(forKey: "computer") == nil
-        view.setNeedsLayout()
-        if on {
-            startCamera()
-        } else {
-            sessionQueue.async { [self] in
-                if session.isRunning { session.stopRunning() }
-            }
-        }
-    }
+    // MARK: Camera (QR code, and the volume buttons' camera route)
 
     private func startCamera() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -205,27 +260,43 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
     }
 
     private func cameraRefused() {
-        setStatus("Camera is off: allow it in Settings > Phone Mouse to scan the QR code", false)
+        showButtonStats("camera off: allow it in Settings > Phone Mouse")
     }
 
     private func runCamera() {
-        guard scanning else { return }
+        let wantsQR = scanning
         sessionQueue.async { [self] in
             if session.inputs.isEmpty {
                 session.beginConfiguration()
-                if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
                 if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
                    let input = try? AVCaptureDeviceInput(device: camera), session.canAddInput(input) {
                     session.addInput(input)
                 }
+                let photo = AVCapturePhotoOutput()             // never used: makes this a regular photo session
+                if session.canAddOutput(photo) { session.addOutput(photo) }
                 if session.canAddOutput(qrOutput) {
                     session.addOutput(qrOutput)
                     qrOutput.setMetadataObjectsDelegate(self, queue: .main)
-                    if qrOutput.availableMetadataObjectTypes.contains(.qr) { qrOutput.metadataObjectTypes = [.qr] }
                 }
                 session.commitConfiguration()
             }
+            let canScan = qrOutput.availableMetadataObjectTypes.contains(.qr)
+            qrOutput.metadataObjectTypes = wantsQR && canScan ? [.qr] : []
             if !session.isRunning { session.startRunning() }
+        }
+    }
+
+    private func showScanner(_ on: Bool) {
+        scanning = on
+        scanner.isHidden = !on
+        cancelScanButton.isHidden = defaults.url(forKey: "computer") == nil
+        preview.removeFromSuperlayer()
+        let host = on ? scanner : cameraThumb
+        host.layer.insertSublayer(preview, at: 0)
+        view.setNeedsLayout()
+        sessionQueue.async { [self] in
+            let canScan = qrOutput.availableMetadataObjectTypes.contains(.qr)
+            qrOutput.metadataObjectTypes = on && canScan ? [.qr] : []
         }
     }
 
@@ -317,9 +388,18 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         statusLabel.textColor = UIColor.pmMuted
         statusLabel.font = UIFont.systemFont(ofSize: 13)
         statusLabel.numberOfLines = 2
-        let header = UIStackView(arrangedSubviews: [statusDot, statusLabel])
-        header.spacing = 8
-        header.alignment = .center
+        cameraThumb.backgroundColor = UIColor.pmPanel
+        cameraThumb.layer.cornerRadius = 10
+        cameraThumb.clipsToBounds = true
+        let statusRow = UIStackView(arrangedSubviews: [statusDot, statusLabel, cameraThumb])
+        statusRow.spacing = 8
+        statusRow.alignment = .center
+        buttonsLabel.textColor = UIColor.pmMuted
+        buttonsLabel.font = UIFont.systemFont(ofSize: 11)
+        buttonsLabel.numberOfLines = 2
+        let header = UIStackView(arrangedSubviews: [statusRow, buttonsLabel])
+        header.axis = .vertical
+        header.spacing = 4
 
         let wheelLabel = UILabel()
         wheelLabel.text = "SCROLL"
@@ -359,7 +439,6 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
         scanStack.axis = .vertical
         scanStack.spacing = 14
         scanner.backgroundColor = UIColor.black
-        scanner.layer.insertSublayer(preview, at: 0)
         scanner.addSubview(scanStack)
         view.addSubview(scanner)
 
@@ -374,6 +453,8 @@ final class MouseViewController: UIViewController, AVCaptureMetadataOutputObject
             column.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
             statusDot.widthAnchor.constraint(equalToConstant: 9),
             statusDot.heightAnchor.constraint(equalToConstant: 9),
+            cameraThumb.widthAnchor.constraint(equalToConstant: 40),
+            cameraThumb.heightAnchor.constraint(equalToConstant: 40),
             wheel.widthAnchor.constraint(equalToConstant: 60),
             leftButton.widthAnchor.constraint(equalTo: rightButton.widthAnchor),
             wheelLabel.centerXAnchor.constraint(equalTo: wheel.centerXAnchor),
