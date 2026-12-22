@@ -16,12 +16,23 @@ Then scan the QR code with a phone on the same Wi-Fi network.
 Options
   --port 8443        port to listen on
   --ip 192.168.1.20  address to put in the link, if the detected one is wrong
+  --tailscale        put this computer's Tailscale address (100.x.y.z) in the link
   --dry-run          print the mouse actions instead of performing them
+
+Away from this Wi-Fi (Tailscale)
+  With Tailscale connected on this computer and on the phone, run
+  python phone_mouse.py --tailscale (on Windows: phone_mouse_tailscale.bat).
+  The link and the QR code then use this computer's Tailscale address, so the
+  phone reaches it from any network (mobile data, another Wi-Fi) with no port
+  opened on your router. Scan the new code (iPhone app: tap Pair first). The
+  same-Wi-Fi link keeps working at the same time. If Tailscale isn't installed
+  or isn't connected, the script says so and stops.
 
 Phones only give motion sensors to HTTPS pages, so the script makes its own
 self-signed certificate: the phone warns about it on the first visit, which is
-expected. A secret key in the link stops other people on the network from
-taking over your mouse.
+expected. It covers the local address and the Tailscale one; when one of them
+is new, the certificate is made again and the browser warns once more. A secret
+key in the link stops other people on the network from taking over your mouse.
 """
 import argparse
 import asyncio
@@ -32,9 +43,12 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import secrets
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -46,6 +60,7 @@ except ImportError:
 
 CONF_DIR = Path.home() / ".phone_mouse"
 QUIET_RELEASE_S = 2.5  # release held buttons if the phone goes silent this long
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")  # every Tailscale IPv4 address is in this range
 
 
 # --------------------------------------------------------------------------- mouse
@@ -688,8 +703,42 @@ def lan_ip():
     return "127.0.0.1"
 
 
-def ensure_certificate(ip):
-    """Self-signed HTTPS certificate for this address, kept in ~/.phone_mouse and reused."""
+def tailscale_ip():
+    """This computer's Tailscale address (100.x.y.z), for a phone on another network. Returns (ip, None), or
+    (None, why) when Tailscale isn't installed or isn't connected."""
+    cli = shutil.which("tailscale")
+    if not cli and sys.platform == "win32":  # the installer's folder, in case it isn't in the PATH
+        for folder in filter(None, (os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles"),
+                                    r"C:\Program Files")):
+            exe = Path(folder) / "Tailscale" / "tailscale.exe"
+            if exe.is_file():
+                cli = str(exe)
+                break
+    why = "Tailscale wasn't found on this computer (get it from https://tailscale.com/download)"
+    if cli:
+        try:
+            done = subprocess.run([cli, "ip", "-4"], capture_output=True, text=True, errors="replace", timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = f"the tailscale command didn't answer ({exc})"
+        else:
+            for word in done.stdout.split():
+                with contextlib.suppress(ValueError):
+                    if ipaddress.ip_address(word).version == 4:
+                        return word, None
+            said = (done.stderr.strip() or done.stdout.strip()).splitlines()
+            why = "Tailscale is installed but not connected" + (f" ({said[-1].strip()[:120]})" if said else "")
+    # No answer from the command: see which local address would be used to reach Tailscale's own range.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        with contextlib.suppress(OSError, ValueError):
+            s.connect(("100.100.100.100", 80))  # Tailscale's service address; no packet is actually sent
+            ip = s.getsockname()[0]
+            if ipaddress.ip_address(ip) in TAILSCALE_NET:
+                return ip, None
+    return None, why
+
+
+def ensure_certificate(ips):
+    """Self-signed HTTPS certificate for these addresses, kept in ~/.phone_mouse and reused."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -697,21 +746,25 @@ def ensure_certificate(ip):
 
     cert_file, key_file = CONF_DIR / "cert.pem", CONF_DIR / "key.pem"
     now = datetime.datetime.now(datetime.timezone.utc)
-    address = ipaddress.ip_address(ip)
+    addresses = list(dict.fromkeys(ipaddress.ip_address(ip) for ip in ips))  # no duplicates, same order
 
     if cert_file.exists() and key_file.exists():
         try:
             cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
             san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            known = san.get_values_for_type(x509.IPAddress)
             expires = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(
                 tzinfo=datetime.timezone.utc)
-            if address in san.get_values_for_type(x509.IPAddress) and expires - now > datetime.timedelta(days=7):
+            if all(a in known for a in addresses) and expires - now > datetime.timedelta(days=7):
                 return cert_file, key_file
+            # A new one is needed (new local address, or expiring). Keep the Tailscale address the old one had,
+            # which doesn't change: if Tailscale is off right now, turning it back on won't need yet another one.
+            addresses += [a for a in known if a in TAILSCALE_NET and a not in addresses]
         except Exception:
             pass  # unreadable, other address or expiring: make a new one
 
     private_key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Phone Mouse {ip}")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Phone Mouse {addresses[0]}")])
     cert = (
         x509.CertificateBuilder()
         .subject_name(name)
@@ -720,8 +773,8 @@ def ensure_certificate(ip):
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=397))  # within Apple's limits for TLS certificates
-        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(address), x509.DNSName("localhost")]),
-                       critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(a) for a in addresses]
+                                                   + [x509.DNSName("localhost")]), critical=False)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .sign(private_key, hashes.SHA256())
@@ -744,9 +797,10 @@ def load_key():
     return key
 
 
-def print_banner(url, dry_run):
+def print_banner(url, dry_run, tailscale=False, tip=""):
     print("\n  Phone Mouse is running" + ("  (dry run: the cursor won't move)" if dry_run else ""))
-    print("  On your phone, on the same Wi-Fi, scan this code or open:\n")
+    where = "with Tailscale connected (any Wi-Fi or mobile data)" if tailscale else "on the same Wi-Fi"
+    print(f"  On your phone, {where}, scan this code or open:\n")
     print("  " + url + "\n")
     try:
         import qrcode
@@ -759,6 +813,8 @@ def print_banner(url, dry_run):
         pass
     print("  First visit: the phone warns about the certificate. It's this script's own, so continue")
     print("  anyway (iPhone: Show Details > visit this website. Android: Advanced > Proceed).")
+    if tip:
+        print("  " + tip)
     print("  Ctrl+C to stop.\n", flush=True)
 
 
@@ -766,6 +822,8 @@ def main():
     parser = argparse.ArgumentParser(description="Use your phone as an air mouse for this computer.")
     parser.add_argument("--port", type=int, default=8443, help="port to listen on (default 8443)")
     parser.add_argument("--ip", help="address to put in the link (default: auto-detected)")
+    parser.add_argument("--tailscale", action="store_true",
+                        help="put this computer's Tailscale address in the link, to connect from any network")
     parser.add_argument("--dry-run", action="store_true", help="print mouse actions instead of doing them")
     args = parser.parse_args()
 
@@ -774,9 +832,15 @@ def main():
         ipaddress.ip_address(ip)
     except ValueError:
         sys.exit(f"--ip needs an IP address like 192.168.1.20, not {ip!r}")
+    ts_ip, ts_problem = tailscale_ip()
+    if args.tailscale and not ts_ip:
+        sys.exit(f"--tailscale: {ts_problem}.\n"
+                 "Install or open Tailscale on this computer, connect it, then run this again"
+                 " (to check: tailscale ip -4).\n"
+                 "Without --tailscale, Phone Mouse still works on the same Wi-Fi.")
 
     CONF_DIR.mkdir(parents=True, exist_ok=True)
-    cert_file, key_file = ensure_certificate(ip)
+    cert_file, key_file = ensure_certificate([ip, ts_ip] if ts_ip else [ip])  # so both links work at once
     key = load_key()
     mouse, buttons = make_mouse(args.dry_run)
 
@@ -784,7 +848,12 @@ def main():
     tls.load_cert_chain(cert_file, key_file)
     logging.getLogger("asyncio").setLevel(logging.CRITICAL)  # hide TLS noise while the phone shows its warning
 
-    print_banner(f"https://{ip}:{args.port}/?k={key}", args.dry_run)
+    host, tip = ip, ""
+    if args.tailscale:
+        host = ts_ip
+    elif ts_ip and ts_ip != ip:
+        tip = "Tailscale found: use --tailscale (or phone_mouse_tailscale.bat) when away from this Wi-Fi."
+    print_banner(f"https://{host}:{args.port}/?k={key}", args.dry_run, args.tailscale, tip)
     try:
         web.run_app(build_app(Bridge(mouse, buttons), key), host="0.0.0.0", port=args.port,
                     ssl_context=tls, print=None)
